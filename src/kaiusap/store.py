@@ -276,11 +276,15 @@ class Store:
             if not path.name.startswith(".") and path.stem >= cutoff:
                 yield json.loads(path.read_text())
 
-    def message(self, prefix):
+    def message(self, given):
+        # inbox prints each id in square brackets, and a model often copies them along; an id never holds a bracket
+        # or a space, so dropping them can't make an id match a different message.
+        prefix = given.strip().strip("[]").strip()
         matches = [p for p in (self.root / "messages").glob("*.json")
-                   if not p.name.startswith(".") and p.stem.startswith(prefix)]
+                   if not p.name.startswith(".") and p.stem.startswith(prefix)] if prefix else []
         if not matches:
-            raise Error("Unknown message. Check kaiusap inbox for its id.", 3)
+            raise Error(f'No message has the id "{given}". A message\'s id is the text in square brackets at the end of '
+                        "its line in kaiusap inbox, such as 20261029T201500Z-k3f9qa.", 3)
         if len(matches) > 1:
             raise Error("Ambiguous message id: " + ", ".join(sorted(p.stem for p in matches)) + ". Use a longer id.", 2)
         return json.loads(matches[0].read_text())

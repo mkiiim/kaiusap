@@ -348,7 +348,13 @@ def test_every_tool_success_and_refusal_shapes(rig, store):
             r = shape(await call(client, "inbox", {"sent": True}, T1), "inbox")
             assert [(m["to"], m["outcome"], m["paste_line"]) for m in r["messages"]] == [("beta", "stored", "Run kaiusap read " + second), ("beta", "stored", "Run kaiusap read " + first)]
             assert refusal(await call(client, "read", {"id": "20"}, T2), 2).startswith("kaiusap: Ambiguous message id: ")
-            assert refusal(await call(client, "read", {"id": "nothing"}, T2), 3) == "kaiusap: Unknown message. Check kaiusap inbox for its id."
+            assert refusal(await call(client, "read", {"id": "nothing"}, T2), 3) == (
+                'kaiusap: No message has the id "nothing". A message\'s id is the text in square brackets at the end of '
+                "its line in kaiusap inbox, such as 20261029T201500Z-k3f9qa.")
+            for empty in ("", "[]", " [ ] "):  # empty once the brackets go: matches nothing, not every message
+                assert refusal(await call(client, "read", {"id": empty}, T2), 3).startswith(f'kaiusap: No message has the id "{empty}".')
+            r = shape(await call(client, "read", {"id": f" [{first}] "}, T1), "read")  # copied with inbox's brackets
+            assert r["message"]["id"] == first
             r = shape(await call(client, "read", {"id": first}, T1), "read")
             assert r["for_handle"] == "beta" and r["state"] == "unread"
             # Both ids can share their stamp and first random characters: use the shortest prefix that matches only `first`.
@@ -360,7 +366,8 @@ def test_every_tool_success_and_refusal_shapes(rig, store):
 
             assert refusal(await call(client, "reply", {"id": first, "body": "x", "reply_needed": False}, T1)) == "kaiusap: This message went to another session (beta at the time). Only that session may reply."
             assert refusal(await call(client, "reply", {"id": first, "body": "x", "reply_needed": True}, T2)) == "kaiusap: Missing required fields: expected_output. Check kaiusap help."
-            assert refusal(await call(client, "reply", {"id": "nothing", "body": "x", "reply_needed": False}, T2), 3) == "kaiusap: Unknown message. Check kaiusap inbox for its id."
+            assert refusal(await call(client, "reply", {"id": "nothing", "body": "x", "reply_needed": False}, T2), 3).startswith(
+                'kaiusap: No message has the id "nothing". ')
             r = shape(await call(client, "reply", {"id": first, "body": "No mismatches.", "reply_needed": False}, T2), "reply")
             assert r["outcome"] == "stored" and store.message(r["message_id"])["subject"] == "Re: Review contract"
             assert store.message(r["message_id"])["in_reply_to"] == first and store.message(r["message_id"])["depth"] == 1
