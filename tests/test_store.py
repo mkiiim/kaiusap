@@ -8,6 +8,7 @@ import pytest
 
 from kaiusap.adapters.claude import ClaudeAdapter
 from kaiusap.store import Store, identifier, now
+from skips import no_tzset  # noqa: E402
 
 
 def append_worker(root, worker):
@@ -183,13 +184,14 @@ def test_identifier_shape_and_alphabet():
 
 
 def test_hook_path_does_not_import_secrets():
-    # `secrets` cost ~4 ms of the 50 ms hook budget on every hook write.
+    # `secrets` cost ~4 ms of a constant hook's budget on every hook write.
     import subprocess, sys
     code = ('import sys, kaiusap.hooks, kaiusap.store, kaiusap.hookstate, kaiusap.adapters.codex, kaiusap.adapters.claude;'
             'kaiusap.store.identifier(); print("secrets" in sys.modules)')
     assert subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout.strip() == 'False'
 
 
+@no_tzset
 def test_retirement_name_is_local_time_to_the_second(monkeypatch):
     """`<handle>~<yymmddhhmmss>`, the local date and time of the handle line's `at`,
     e.g. `sband-cld~261108173612`; both adapters build it here."""
@@ -202,3 +204,21 @@ def test_retirement_name_is_local_time_to_the_second(monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_an_old_temporary_file_that_cant_be_deleted_doesnt_fail_a_send(store, monkeypatch):
+    from pathlib import Path
+    (store.root / 'messages').mkdir(parents=True, exist_ok=True)
+    stale = store.root / 'messages' / '.tmp-stale'
+    stale.write_bytes(b'half')
+    os.utime(stale, (time.time() - 7200, time.time() - 7200))
+    real = Path.unlink
+
+    def refuse(path, *args, **kwargs):
+        if path == stale:
+            raise PermissionError(13, 'another program holds it open', str(path))
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'unlink', refuse)
+    at = now()
+    store.save_message({'id': identifier(at), 'created': at, 'chain_id': identifier(at), 'body': 'still sent'})
+    assert stale.exists() and len(list((store.root / 'messages').glob('*.json'))) == 1

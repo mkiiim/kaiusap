@@ -1,4 +1,5 @@
-"""The Codex app-server daemon: discovery and a JSON-RPC client over its Unix socket.
+"""The Codex app-server daemon: discovery and a JSON-RPC client over its Unix socket (on Windows,
+through `codex app-server proxy`).
 
 `websockets` is imported here only, so hooks and every verb that doesn't talk to
 the daemon never load it.
@@ -76,9 +77,11 @@ def find_daemon(run, deadline, environ=None):
 class Daemon:
     """One WebSocket connection; requests are matched to answers by id, everything with a `method` is ignored."""
 
-    def __init__(self, socket_path, version, deadline, client_version):
+    def __init__(self, socket_path, version, deadline, client_version, environ=None):
         self.socket_path, self.version, self.deadline, self.client_version = socket_path, version, deadline, client_version
+        self.environ = environ
         self.connection = None
+        self.proxy = None  # on Windows, the `codex app-server proxy` process carrying the connection
         self.counter = 0
         self.broken = False  # a write was aborted or the connection dropped: nothing more can be sent
 
@@ -88,8 +91,12 @@ class Daemon:
         limit = self.deadline.limit(CONNECT_LIMIT)
         if limit <= 0:
             raise DaemonError("timeout", "no time left to connect")
+        from .. import system
         try:
-            self.connection = unix_connect(self.socket_path, uri="ws://localhost/", open_timeout=limit, close_timeout=1, legacy=True)
+            if system.WINDOWS:
+                self.connection, self.proxy = proxy_connect(self.socket_path, limit, self.environ)
+            else:
+                self.connection = unix_connect(self.socket_path, uri="ws://localhost/", open_timeout=limit, close_timeout=1, legacy=True)
         except TimeoutError:
             raise DaemonError("timeout", "connecting to the daemon took too long") from None
         except PermissionError:
@@ -219,6 +226,13 @@ class Daemon:
         return self.connection is not None and not self.broken and self.connection.state is State.OPEN
 
     def close(self):
+        if self.proxy is not None:
+            # The proxy closes its output only once its input has ended, and the WebSocket close waits for
+            # that output to end: so its input ends first. Each request has had its answer, or its time ran out.
+            try:
+                self.proxy.stdin.close()
+            except OSError:
+                pass
         if self.connection is not None:
             try:
                 self.connection.close_timeout = self.deadline.limit(1)
@@ -226,6 +240,76 @@ class Daemon:
             except Exception:
                 pass
             self.connection = None
+        if self.proxy is not None:
+            stop_proxy(self.proxy, self.deadline.limit(1))
+            self.proxy = None
+
+
+def proxy_connect(socket_path, limit, environ=None):
+    """On Windows, a WebSocket to the daemon through `codex app-server proxy --sock`: Python there has no
+    Unix sockets, so the proxy carries the bytes, and a local socket pair joins its stdin and stdout to
+    the WebSocket client. Returns (connection, proxy process)."""
+    import socket
+    import subprocess
+    import threading
+    from websockets.sync.client import connect
+    from .. import system
+    env = {k: v for k, v in (os.environ if environ is None else environ).items() if k != "CODEX_HOME"}
+    program = system.which("codex", env.get("PATH"))
+    if program is None:
+        raise FileNotFoundError("codex isn't on the PATH")
+    # Found on the PATH only; a .cmd launcher gets its arguments quoted, so cmd.exe reads none of them as commands.
+    proxy = system.popen(system.command(program, ["app-server", "proxy", "--sock", socket_path]),
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=env,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    ours, theirs = socket.socketpair()
+
+    def from_proxy():
+        try:
+            while data := proxy.stdout.read(65536):
+                theirs.sendall(data)
+        except OSError:
+            pass
+        try:
+            theirs.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def to_proxy():
+        try:
+            while data := theirs.recv(65536):
+                proxy.stdin.write(data)
+        except (OSError, ValueError):  # ValueError: the close below or Daemon.close came first
+            pass
+        try:
+            proxy.stdin.close()  # the proxy ends when its input does
+        except OSError:
+            pass
+
+    relays = [threading.Thread(target=from_proxy, daemon=True), threading.Thread(target=to_proxy, daemon=True)]
+    for relay in relays:
+        relay.start()
+    proxy.relay = (theirs, relays)
+    try:
+        return connect("ws://localhost/", sock=ours, open_timeout=limit, close_timeout=1, legacy=True), proxy
+    except BaseException:
+        ours.close()
+        stop_proxy(proxy, 0)
+        raise
+
+
+def stop_proxy(proxy, limit):
+    """End the proxy: its input is closed by now, so it exits by itself; after `limit` it is killed."""
+    import subprocess
+    theirs, relays = proxy.relay
+    try:
+        proxy.wait(max(limit, 0))
+    except subprocess.TimeoutExpired:
+        proxy.kill()
+        proxy.wait()
+    theirs.close()
+    for relay in relays:
+        relay.join(1)
 
 
 def time_locale_env(environ=None):
@@ -241,27 +325,49 @@ def proc_start_time(pid, root="/proc"):
     after boot) plus `btime` from `<root>/stat`, cut to the second, as UTC; None when it can't be read."""
     from datetime import datetime, timezone
     from pathlib import Path
+    from .. import system
     try:
-        stat = Path(root, str(pid), "stat").read_text()
+        stat = Path(root, str(pid), "stat").read_text(encoding="utf-8")
         ticks = int(stat[stat.rindex(")") + 2:].split()[19])  # the fields after `comm` start at field 3
-        btime = next(int(line.split()[1]) for line in Path(root, "stat").read_text().splitlines() if line.startswith("btime "))
+        btime = next(int(line.split()[1]) for line in Path(root, "stat").read_text(encoding="utf-8").splitlines() if line.startswith("btime "))
         seconds = btime + ticks // os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError, IndexError, StopIteration):
         return None
-    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return system.utc_text(datetime.fromtimestamp(seconds, timezone.utc))
 
 
 def linux_start_time(pid, runner):
     """On Linux, with the real process runner, the start time from /proc, else None (the caller then
     uses `ps` `lstart`). A runner a test supplies keeps `ps`'s answer, so a fake process stays fake."""
     import sys
-    if runner is not run_command or not sys.platform.startswith("linux"):
+    from .. import system
+    if runner is not system.run_command or not sys.platform.startswith("linux"):
         return None
     return proc_start_time(pid)
 
 
-def run_command(argv, limit, env=None):
-    """The default subprocess runner: (exit code, stdout). Raises TimeoutExpired or OSError."""
-    import subprocess
-    completed = subprocess.run(argv, capture_output=True, text=True, timeout=limit, env=env, stdin=subprocess.DEVNULL)
-    return completed.returncode, completed.stdout
+def windows_facts(runner):
+    """Whether process facts come from Windows' own calls instead of ps and tmux: on Windows, with the real
+    process runner. Windows has neither ps nor tmux, so the tmux steps do nothing there. A runner a test
+    supplies keeps ps's and tmux's answers, so a fake process stays fake."""
+    from .. import system
+    return system.WINDOWS and runner is system.run_command
+
+
+def windows_args(pid, table):
+    """A Windows process's command line flattened as ps prints it: the program's name from the snapshot
+    `table` (system.processes()), without ".exe", then the arguments after the program. None when it
+    can't be read."""
+    from .. import system
+    line = system.process_command(pid)
+    if line is None or pid not in table:
+        return None
+    line = line.lstrip()
+    if line.startswith('"'):
+        end = line.find('"', 1)
+        rest = line[end + 1:] if end >= 0 else ""
+    else:
+        rest = line.partition(" ")[2]
+    name = table[pid][1]
+    name = name[:-4] if name.lower().endswith(".exe") else name
+    return (name + " " + rest.strip()).strip()

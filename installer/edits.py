@@ -9,7 +9,9 @@ TOML goes through `tomlkit` (an installer-only dependency, imported when a TOML 
 JSONC go through the small editor below: it tokenizes the file, finds the spans of the objects on
 the key's path, and inserts or removes one member's text, leaving every other byte as it was.
 
-This module does not import kaiusap: the installer runs before kaiusap is installed.
+The installer runs before kaiusap is installed, so of kaiusap this module imports only kaiusap.system, from the
+checkout (install.sh puts its src on the path), which needs nothing beyond Python's standard library: it replaces
+and deletes files as everything else does, waiting briefly while another program holds one open.
 """
 
 import copy
@@ -17,9 +19,12 @@ import json
 import os
 import re
 import shutil
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from kaiusap import system
+
+NOT_AS_PLANNED = "the edit didn't come out as planned"  # after an edit, the file reads otherwise
 
 MISSING = object()  # "no value"
 
@@ -89,12 +94,13 @@ def undo(record, stamp):
 def describe(spec):
     """One line for the installer's plan."""
     if isinstance(spec, TomlListItem):
-        return f'Add {json.dumps(spec.item)} to [{".".join(spec.table)}] {spec.key} in {_tilde(spec.file)}'
+        return (f'Add {json.dumps(spec.item)} to [{".".join(spec.table)}] {spec.key} in '
+                f'{system.short(_path(spec.file), Path.home())}')
     if isinstance(spec, JsonKey):
         dotted = ".".join(spec.path)
         if isinstance(spec.value, (dict, list)):
-            return f"Add {dotted} to {_tilde(spec.file)}"
-        return f"Add {dotted} = {json.dumps(spec.value)} to {_tilde(spec.file)}"
+            return f"Add {dotted} to {system.short(_path(spec.file), Path.home())}"
+        return f"Add {dotted} = {json.dumps(spec.value)} to {system.short(_path(spec.file), Path.home())}"
     raise TypeError(f"not an edit: {spec!r}")
 
 
@@ -102,14 +108,6 @@ def describe(spec):
 
 def _path(file):
     return Path(os.path.expanduser(file))
-
-
-def _tilde(file):
-    text = str(_path(file))
-    home = str(Path.home())
-    if text == home or text.startswith(home.rstrip(os.sep) + os.sep):
-        return "~" + text[len(home.rstrip(os.sep)):]
-    return text
 
 
 def _check_stamp(stamp):
@@ -124,11 +122,11 @@ def _read(path, instruction):
     except FileNotFoundError:
         return None
     except OSError as e:
-        raise CannotEdit(f"{_tilde(path)} can't be read: {e}", instruction) from e
+        raise CannotEdit(f"{system.short(_path(path), Path.home())} can't be read: {e}", instruction) from e
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as e:
-        raise CannotEdit(f"{_tilde(path)} isn't UTF-8", instruction) from e
+        raise CannotEdit(f"{system.short(_path(path), Path.home())} isn't UTF-8", instruction) from e
 
 
 def _backup(path, stamp):
@@ -145,7 +143,8 @@ def _backup(path, stamp):
 
 
 def _write(path, text):
-    """Write atomically (temp file + rename), keeping an existing file's mode; through a symlink to its target."""
+    """Write whole (system.write_file), keeping an existing file's mode; through a symlink to its target. InUse while
+    another program holds the file: the step stops, the file as it was."""
     real = Path(os.path.realpath(path))
     real.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -154,20 +153,7 @@ def _write(path, text):
         umask = os.umask(0)
         os.umask(umask)
         mode = 0o666 & ~umask
-    fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.", suffix=".kaiusap-tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, real)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        raise
+    system.write_file(real, text.encode("utf-8"), mode=mode)
 
 
 def _newline(text):
@@ -196,7 +182,8 @@ def _toml_line(spec, current=None):
 
 
 def _toml_instruction(spec, current=None):
-    return f"Add under [{'.'.join(spec.table)}] in {_tilde(spec.file)}:\n{_toml_line(spec, current)}"
+    return (f"Add under [{'.'.join(spec.table)}] in {system.short(_path(spec.file), Path.home())}:\n"
+            f"{_toml_line(spec, current)}")
 
 
 def _toml_parse(spec, text, instruction=None):
@@ -204,7 +191,8 @@ def _toml_parse(spec, text, instruction=None):
     try:
         return tomlkit.parse(text)
     except Exception as e:
-        raise CannotEdit(f"{_tilde(spec.file)} isn't valid TOML: {e}", instruction or _toml_instruction(spec)) from e
+        raise CannotEdit(f"{system.short(_path(spec.file), Path.home())} isn't valid TOML: {e}",
+                         instruction or _toml_instruction(spec)) from e
 
 
 def _toml_find(doc, table):
@@ -283,7 +271,8 @@ def _toml_apply(spec, stamp):
     written = _plain(_toml_lookup(_toml_parse(spec, new_text), spec.table, spec.key))
     expected = (before or []) + [spec.item] if before_present else list(spec.default) + [spec.item]
     if written != expected:
-        raise CannotEdit(f"{_tilde(spec.file)}: the edit didn't come out as planned", _toml_instruction(spec, before))
+        raise CannotEdit(f"{system.short(_path(spec.file), Path.home())}: {NOT_AS_PLANNED}", _toml_instruction(spec,
+                                                                                                               before))
     backup = None if created_file else _backup(path, stamp)
     _write(path, new_text)
     return {"kind": "toml_list_item", "file": str(path), "table": list(spec.table), "key": spec.key,
@@ -302,7 +291,8 @@ def _toml_undo(record, stamp):
     tomlkit = _tomlkit()
     path = _path(record["file"])
     spec = TomlListItem(record["file"], tuple(record["table"]), record["key"], record["item"])
-    how = f"Remove {json.dumps(spec.item)} from [{'.'.join(spec.table)}] {spec.key} in {_tilde(spec.file)}"
+    how = (f"Remove {json.dumps(spec.item)} from [{'.'.join(spec.table)}] {spec.key} in "
+           f"{system.short(_path(spec.file), Path.home())}")
     text = _read(path, how)
     if text is None:
         return "absent"
@@ -340,7 +330,7 @@ def _toml_undo(record, stamp):
         new_text = re.sub(r"(?<!\r)\n", "\r\n", new_text)
     _backup(path, stamp)
     if record.get("created_file") and not new_text.strip():
-        path.unlink()
+        system.delete(path)
     else:
         _write(path, new_text)
     return "removed"
@@ -511,7 +501,7 @@ def _nested(path, value):
 
 
 def _json_instruction(spec):
-    return (f"Add this to {_tilde(spec.file)}, merged into what is there:\n"
+    return (f"Add this to {system.short(_path(spec.file), Path.home())}, merged into what is there:\n"
             + json.dumps(_nested(spec.path, spec.value), indent=2))
 
 
@@ -522,7 +512,7 @@ def _json_load(spec, text, instruction=None):
         _walk(root, spec.path)
         return root
     except _Bad as e:
-        raise CannotEdit(f"{_tilde(spec.file)} can't be read as JSON: {e}",
+        raise CannotEdit(f"{system.short(_path(spec.file), Path.home())} can't be read as JSON: {e}",
                          instruction or _json_instruction(spec)) from e
 
 
@@ -688,7 +678,8 @@ def _json_apply(spec, stamp):
         if ok and path.suffix.lower() == ".json" and _strict(text) and not _strict(new_text):
             ok = False
         if not ok:
-            raise CannotEdit(f"{_tilde(spec.file)}: the edit didn't come out as planned", _json_instruction(spec))
+            raise CannotEdit(f"{system.short(_path(spec.file), Path.home())}: {NOT_AS_PLANNED}",
+                             _json_instruction(spec))
     backup = None if created_file else _backup(path, stamp)
     _write(path, new_text)
     return {"kind": "json_key", "file": str(path), "path": list(spec.path), "key": None,
@@ -701,7 +692,7 @@ def _json_undo(record, stamp):
     path = _path(record["file"])
     keys = tuple(record["path"])
     spec = JsonKey(record["file"], keys, record["written"])
-    how = f"Remove {'.'.join(keys)} from {_tilde(record['file'])}"
+    how = f"Remove {'.'.join(keys)} from {system.short(_path(record['file']), Path.home())}"
     text = _read(path, how)
     if text is None:
         return "absent"
@@ -733,10 +724,11 @@ def _json_undo(record, stamp):
     except _Bad:
         ok = False
     if not ok or (path.suffix.lower() == ".json" and _strict(original) and not _strict(text)):
-        raise CannotEdit(f"{_tilde(record['file'])}: removing {'.'.join(keys)} didn't come out as planned", how)
+        raise CannotEdit(f"{system.short(_path(record['file']), Path.home())}: removing {'.'.join(keys)} didn't come "
+                         "out as planned", how)
     _backup(path, stamp)
     if record.get("created_file") and not _parse(text).members and _only_space(text, _parse(text)):
-        path.unlink()
+        system.delete(path)
     else:
         _write(path, text)
     return "removed"

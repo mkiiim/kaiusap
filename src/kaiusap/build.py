@@ -17,13 +17,13 @@ def version():
     try:
         return installed("kaiusap")
     except PackageNotFoundError:
-        return "0.4.2"
+        return "0.5.0"
 
 
 def installed(record=None):
     """`{version, commit, commit_date, dirty}` as the files on disk say now; unknown fields null."""
     try:
-        data = json.loads(Path(record or RECORD).read_text())
+        data = json.loads(Path(record or RECORD).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
     data = data if isinstance(data, dict) else {}
@@ -43,21 +43,25 @@ def running():
 
 def committed(date):
     """A commit's ISO 8601 date as this machine's local date and time, `2026-11-16 15:22`, or None."""
-    from datetime import datetime
+    from .system import local
     try:
-        return datetime.fromisoformat(date).astimezone().strftime("%Y-%m-%d %H:%M")
+        return local(date)
     except (TypeError, ValueError):
         return None
 
 
 def label(build):
-    """`0.1.0 (34c325b, committed 2026-11-11 08:46)`, `0.1.0 (34c325b+dirty, …)`, or `0.1.0 (commit unknown)`.
-    The time is the commit's, in local time: the same for every build of that commit."""
+    """`0.1.0 (34c325b, committed 2026-11-11 08:46)`, `0.1.0 (34c325b+dirty, …)`, or `0.1.0 (commit unknown)`;
+    `unknown` for no build, and for a build that names no version. The time is the commit's, in local time: the same
+    for every build of that commit, and left out when the build doesn't carry it."""
+    if not build:
+        return "unknown"
+    version = build.get("version") or "unknown"
     if not build.get("commit"):
-        return f"{build['version']} (commit unknown)"
+        return f"{version} (commit unknown)"
     commit = build["commit"][:7] + ("+dirty" if build.get("dirty") else "")
     when = committed(build.get("commit_date"))
-    return f"{build['version']} ({commit}" + (f", committed {when})" if when else ")")
+    return f"{version} ({commit}" + (f", committed {when})" if when else ")")
 
 
 def stale_warning():

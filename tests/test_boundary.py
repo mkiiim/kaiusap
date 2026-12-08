@@ -4,8 +4,9 @@ The base may not name a provider. In the Python base modules (`kaiusap/*.py`) th
 name, in any case, in a string constant (display names such as "Claude" included) or an identifier, no
 import of an adapter module, and no provider event name (`SessionStart`, ...) in a string constant, such
 as a comparison with one. Docstrings and comments may name them: they decide nothing. The native engine
-(`native/hook.rs`) and the build (`setup.py`) name neither, comments included, since both are read as
-the provider-free half of the native fast path.
+(`native/hook.rs`, with `native/job.rs`), the Windows launcher (`native/launcher.rs`) and the build
+(`setup.py`) name neither, comments included, since they are read as the provider-free half of the native
+fast path.
 
 KNOWN lists the exceptions, each source line with its reason, and nothing else: a new mention fails here,
 and so does a known one that is gone, until it is removed from KNOWN.
@@ -192,7 +193,7 @@ def engine_mentions(path):
 
 def test_the_native_engine_and_the_build_name_no_provider():
     # The engine names no provider; the build finds the parts by listing adapters/*.rs.
-    problems = [f"{path}:{number}: {line}" for path in ("native/hook.rs", "setup.py")
+    problems = [f"{path}:{number}: {line}" for path in ("native/hook.rs", "native/job.rs", "native/launcher.rs", "setup.py")
                 for number, line in engine_mentions(REPO / path)]
     assert not problems, "\n".join(problems)
 
@@ -421,10 +422,10 @@ def test_an_adapter_keeps_its_derived_files_in_its_own_store_directory(store):
     store.start(dict(record, session_id="other", session_key="claude:other"))
     assert not store.adapter_dir("claude").exists()  # the base derives nothing itself
     def update(row):
-        import fcntl
+        from kaiusap import system
         with open(store.root / "sessions/starts.jsonl") as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                system.lock(stream.fileno(), wait=False)
             except BlockingIOError:
                 held.append(True)
         claude.update_index(row)

@@ -187,13 +187,13 @@ def test_reading_settings_imports_no_adapter(tmp_path):
 
 
 def test_whoami_store_probe_warns_without_failing(pair, store, monkeypatch):
-    import os
-    original = os.open
+    from kaiusap import system
+    original = system.open
     def deny_probe(path, *args, **kwargs):
         if str(path) == str(store.root / 'lock'):
             raise PermissionError('injected')
         return original(path, *args, **kwargs)
-    monkeypatch.setattr(os, 'open', deny_probe)
+    monkeypatch.setattr(system, 'open', deny_probe)
     result = pair[0].run('whoami', {})
     assert result['handle'] == 'alpha'
     assert 'sandbox' in result['warnings'][0]
@@ -244,9 +244,9 @@ def test_joining_send_after_a_prompt_starts_a_new_chain(pair, store, prompted):
 
 def test_prompt_before_the_ancestor_or_in_another_session_keeps_the_chain(pair, store):
     from datetime import timedelta
-    from kaiusap.store import instant
+    from datetime import datetime
     a, b = pair
-    old = (instant(now()) - timedelta(minutes=5)).isoformat().replace('+00:00', 'Z')
+    old = (datetime.fromisoformat(now()) - timedelta(minutes=5)).isoformat().replace('+00:00', 'Z')
     prompt_line(store, 'codex:b', at=old)  # older than the ancestor's created
     prompt_line(store, 'codex:b')  # within the 3 s read window, but before created
     mid = send(a)['message_id']
@@ -261,8 +261,8 @@ def test_prompt_before_the_ancestor_or_in_another_session_keeps_the_chain(pair, 
 def test_prompted_since_stops_three_seconds_before_created(store):
     from datetime import timedelta
     from kaiusap.model import prompted_since
-    from kaiusap.store import instant
-    created = instant(now())
+    from datetime import datetime
+    created = datetime.fromisoformat(now())
     stamp = lambda seconds: (created + timedelta(seconds=seconds)).isoformat().replace('+00:00', 'Z')
     # Out of `at` order by more than one hook's budget: the reader has stopped before it.
     prompt_line(store, 'codex:b', at=stamp(1))
@@ -328,13 +328,13 @@ def test_sandboxed_shell_whoami_says_unknown(pair, store):
 def test_read_only_store_counts_as_the_sandbox(pair, store, monkeypatch):
     """A read-only file system (EROFS) is handled as a permission error."""
     import errno
-    import os
-    original = os.open
+    from kaiusap import system
+    original = system.open
     def read_only(path, *args, **kwargs):
         if str(path) == str(store.root / "lock"):
             raise OSError(errno.EROFS, "Read-only file system")
         return original(path, *args, **kwargs)
-    monkeypatch.setattr(os, "open", read_only)
+    monkeypatch.setattr(system, "open", read_only)
     result = pair[0].run("whoami", {})
     assert result["reason_code"] == "sandboxed" and "sandbox" in result["warnings"][0]
     from kaiusap.errors import store_error

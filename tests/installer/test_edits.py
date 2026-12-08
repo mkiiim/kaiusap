@@ -8,11 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from kaiusap import system
+
 tomlkit = pytest.importorskip("tomlkit")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the repo root: installer/ isn't installed
 
 from installer.edits import MISSING, CannotEdit, JsonKey, TomlListItem, apply, check, describe, undo  # noqa: E402
+from skips import no_links  # noqa: E402
 
 STAMP = "261113164000"
 LATER = "261113170000"
@@ -59,7 +62,7 @@ def test_toml_append_keeps_comments_and_backs_up(tmp_path):
     text = f.read_text()
     assert text == CODEX.replace('["activity", "thread-name"]', '["activity", "thread-name", "thread-id"]')
     assert check(spec) == "present"
-    assert stat.S_IMODE(f.stat().st_mode) == 0o640
+    assert system.WINDOWS or stat.S_IMODE(f.stat().st_mode) == 0o640  # Windows keeps no POSIX permission bits
     backup = tmp_path / f"config.toml.kaiusap-backup-{STAMP}"
     assert backup.read_text() == CODEX
     assert record == roundtrip(record)
@@ -355,6 +358,7 @@ def test_backup_never_overwritten(tmp_path):
     assert Path(record["backup"]).read_text() == '{"a": 1}'
 
 
+@no_links
 def test_symlinked_file_is_written_through(tmp_path):
     real = tmp_path / "dotfiles" / "opencode.json"
     real.parent.mkdir()
@@ -374,12 +378,12 @@ def test_stamp_and_sentinel():
 
 def test_describe(tmp_path):
     home = Path.home()
-    assert describe(title(home / ".codex" / "config.toml")) == \
-        'Add "thread-id" to [tui] terminal_title in ~/.codex/config.toml'
+    shown = str(Path("~", ".codex", "config.toml"))  # this system's separator: ~\.codex\config.toml on Windows
+    assert describe(title(home / ".codex" / "config.toml")) == f'Add "thread-id" to [tui] terminal_title in {shown}'
     assert describe(mcp(home / ".config" / "opencode" / "opencode.json")) == \
-        "Add mcp.servers.kaiusap to ~/.config/opencode/opencode.json"
+        f"Add mcp.servers.kaiusap to {Path('~', '.config', 'opencode', 'opencode.json')}"
     assert describe(JsonKey("~/.kaiusap/settings.json", ("opencode2_command",), "opencode2")) == \
-        'Add opencode2_command = "opencode2" to ~/.kaiusap/settings.json'
+        f'Add opencode2_command = "opencode2" to {Path("~", ".kaiusap", "settings.json")}'
     assert describe(mcp(tmp_path.parent / "elsewhere.json")).endswith(str(tmp_path.parent / "elsewhere.json"))
 
 

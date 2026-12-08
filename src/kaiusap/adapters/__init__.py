@@ -97,7 +97,8 @@ def tail_records(path, limit=TAIL_LIMIT, step=TAIL_STEP):
     A line cut by the limit, a line that isn't a JSON object and a file that can't be read are skipped."""
     import json
     try:
-        with open(path, "rb") as handle:
+        from .. import system
+        with system.stream(path, "rb") as handle:
             end = handle.seek(0, 2)
             position, head = end, b""
             while position > 0 and end - position < limit:
@@ -301,11 +302,11 @@ ACTIVITY_WAITS = ("approval", "user_input")
 def activity_reading(state, waiting_on=()):
     """A `sessions` row's `activity`: `{state, waiting_on, observed_at}`, read now. `waiting_on` is kept
     only for `blocked`, in ACTIVITY_WAITS' order."""
-    from datetime import datetime, timezone
+    from .. import system
     if state not in ACTIVITY_STATES:
         raise ValueError(f"unknown activity state {state!r}")
     waits = [name for name in ACTIVITY_WAITS if name in waiting_on] if state == "blocked" else []
-    at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    at = system.utc_text(system.utcnow(), "milliseconds")
     return {"state": state, "waiting_on": waits, "observed_at": at}
 
 

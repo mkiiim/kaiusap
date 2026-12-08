@@ -10,6 +10,9 @@ import pytest
 
 from kaiusap.adapters.opencode2 import Service, ServiceError, message_id, registration_path
 from kaiusap.store import Store
+from skips import no_opencode  # noqa: E402
+
+pytestmark = no_opencode
 
 PASSWORD = "s3cret-not-for-logs"
 
@@ -166,7 +169,7 @@ def test_failures_map_to_reason_codes_and_never_carry_the_password(tmp_path, fak
 
 
 def test_the_adapter_imports_no_http_module_until_it_makes_a_request():
-    # The prompt hook has 50 ms; urllib.request and its http/ssl imports cost about 17 ms, so the adapter
+    # The prompt hook has CONSTANT_BUDGET; urllib.request and its http/ssl imports cost about 17 ms, so the adapter
     # imports them only in a request (found in the live test, 2026-11-12).
     import subprocess
     import sys

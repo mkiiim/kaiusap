@@ -3,10 +3,12 @@
 //! store's signature, and hands over to Python. It names no provider: each provider's fast path is
 //! an optional part, `src/kaiusap/adapters/<p>.rs`, behind `Provider` below, and the build
 //! generates the table of parts (`PARTS`) from the files it finds.
-//! Non-hook commands exec the Python interpreter beside this installed executable.
+//! Non-hook commands exec the Python interpreter beside this installed executable (on Windows, which
+//! has no exec, they start it and wait for it).
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -176,12 +178,15 @@ fn envelope(input: &[u8]) -> bool {
     parser.pos == input.len()
 }
 
+// The user's home folder as Python's `Path.home()` finds it: HOME, or USERPROFILE on Windows.
+fn home() -> Option<std::ffi::OsString> {
+    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+}
+
 fn log_error(reason: &str) {
     let root = env::var_os("KAIUSAP_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".kaiusap"))
-        });
+        .or_else(|| home().map(|home| std::path::PathBuf::from(home).join(".kaiusap")));
     if let Some(root) = root {
         if fs::create_dir_all(&root).is_ok() {
             if let Ok(mut file) = OpenOptions::new()
@@ -296,12 +301,9 @@ fn get(m: &std::collections::BTreeMap<String, String>, key: &str) -> Option<Stri
 fn root() -> std::path::PathBuf {
     env::var_os("KAIUSAP_HOME")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".kaiusap")
-        })
+        .unwrap_or_else(|| std::path::PathBuf::from(home().unwrap_or_default()).join(".kaiusap"))
 }
 fn signature(root: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     let mut paths: Vec<String> = [
         "handles.jsonl",
         "sessions/personas.jsonl",
@@ -330,19 +332,41 @@ fn signature(root: &std::path::Path) -> Option<String> {
     paths.extend(events);
     let mut result = Vec::new();
     for path in paths {
-        match fs::metadata(root.join(&path)) {
-            Ok(m) => result.push(format!(
-                "{}:{}:{}:{}",
-                path,
-                m.ino(),
-                m.len(),
-                m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
-            )),
+        match stat(&root.join(&path)) {
+            Ok(print) => result.push(format!("{path}:{print}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => result.push(format!("{path}:-")),
             Err(_) => return None,
         }
     }
     Some(result.join("\n"))
+}
+// A path's `inode:size:mtime_ns`, the numbers Python's os.stat gives for it.
+#[cfg(unix)]
+fn stat(path: &std::path::Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path)?;
+    Ok(format!(
+        "{}:{}:{}",
+        m.ino(),
+        m.len(),
+        m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
+    ))
+}
+// On Windows os.stat's inode is the file's index on its volume, which only an open file gives.
+#[cfg(windows)]
+fn stat(path: &std::path::Path) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(win::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let (_, index) = win::identity(&file)?;
+    let m = file.metadata()?;
+    let mtime = m
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128);
+    Ok(format!("{}:{}:{}", index, m.len(), mtime))
 }
 // Civil date conversion from Unix days, using the proleptic Gregorian calendar.
 fn timestamp() -> String {
@@ -368,10 +392,99 @@ fn timestamp() -> String {
         elapsed.subsec_micros()
     )
 }
+#[cfg(windows)]
+mod job;
+#[cfg(unix)]
 extern "C" {
     fn flock(fd: i32, op: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn fsync(fd: i32) -> i32;
+}
+
+// The Windows calls the engine makes, declared here so the build needs no crates.
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    type Handle = *mut c_void;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    // The store's lock: one byte far past any data, as the Python side locks it, so it never blocks
+    // a reader or writer of the file itself (Windows enforces a lock on the bytes it covers).
+    const LOCK_LOW: u32 = 0xFFFF_FFFE;
+    const LOCK_HIGH: u32 = 0x7FFF_FFFF;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: Handle,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInformation {
+        attributes: u32,
+        creation: FileTime,
+        access: FileTime,
+        write: FileTime,
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(file: Handle, flags: u32, reserved: u32, low: u32, high: u32, at: *mut Overlapped) -> i32;
+        fn UnlockFileEx(file: Handle, reserved: u32, low: u32, high: u32, at: *mut Overlapped) -> i32;
+        fn GetFileInformationByHandle(file: Handle, info: *mut FileInformation) -> i32;
+    }
+    fn range() -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: LOCK_LOW,
+            offset_high: LOCK_HIGH,
+            event: std::ptr::null_mut(),
+        }
+    }
+    /// Take the store's lock without waiting: false when another holder has it.
+    pub fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
+        let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+        if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut range()) } != 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+            Ok(false)
+        } else {
+            Err(e)
+        }
+    }
+    /// Release the lock now: Windows frees a closed file's lock only when it gets to it.
+    pub fn unlock(file: &std::fs::File) {
+        unsafe {
+            UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut range());
+        }
+    }
+    /// An open file's volume serial number and file index, which os.stat gives as st_dev and st_ino.
+    pub fn identity(file: &std::fs::File) -> std::io::Result<(u32, u64)> {
+        let mut info = FileInformation::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info.volume_serial, (info.index_high as u64) << 32 | info.index_low as u64))
+    }
 }
 /// The store format this engine writes: Python's `storeformat.STORE_FORMAT`.
 const STORE_FORMAT: i64 = 1;
@@ -402,22 +515,15 @@ fn append(
     line: &str,
     end: Instant,
 ) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     if let Some(reason) = newer_format(root) {
         return Err(std::io::Error::new(std::io::ErrorKind::Other, reason));
     }
     let path = root.join(relative);
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
-    let (fresh, mut f) = loop {
+    let (fresh, f) = loop {
         let fresh = !path.exists();
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        let f = Locked(open_appending(&path)?);
         loop {
             if Instant::now() >= end {
                 return Err(std::io::Error::new(
@@ -425,42 +531,107 @@ fn append(
                     "append deadline",
                 ));
             }
-            if unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0 {
+            if try_lock(&f.0)? {
                 break;
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::WouldBlock {
-                return Err(e);
             }
             std::thread::sleep(std::time::Duration::from_micros(250));
         }
-        if same_file(&f, &path)? {
+        if same_file(&f.0, &path)? {
             break (fresh, f);
         }
     };
-    let len = f.metadata()?.len();
+    let mut file = &f.0;
+    let len = file.metadata()?.len();
     if len > 0 {
         let mut byte = [0];
-        f.read_at(&mut byte, len - 1)?;
+        read_at(file, &mut byte, len - 1)?;
         if byte != [b'\n'] {
-            f.write_all(b"\n")?;
+            file.write_all(b"\n")?;
         }
     }
-    f.write_all(format!("{line}\n").as_bytes())?;
-    let sync = |file: &fs::File| -> std::io::Result<()> {
-        if unsafe { fsync(file.as_raw_fd()) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    };
-    sync(&f)?;
+    file.write_all(format!("{line}\n").as_bytes())?;
+    sync(file)?;
     if fresh {
-        sync(&fs::File::open(parent)?)?;
+        sync_dir(parent)?;
     }
     Ok(())
 }
+/// A store file this engine may hold the lock on; the lock is released when it is dropped.
+struct Locked(fs::File);
+impl Drop for Locked {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        win::unlock(&self.0);
+    }
+}
+#[cfg(unix)]
+fn open_appending(path: &std::path::Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+}
+#[cfg(windows)]
+fn open_appending(path: &std::path::Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().create(true).read(true).append(true).open(path)
+}
+/// Take the store's exclusive lock without waiting: false when another holder has it.
+#[cfg(unix)]
+fn try_lock(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    if unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+#[cfg(windows)]
+fn try_lock(file: &fs::File) -> std::io::Result<bool> {
+    win::try_lock(file)
+}
+#[cfg(unix)]
+fn read_at(file: &fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buffer, offset)
+}
+// It moves the file's position, which an appending file's writes don't use.
+#[cfg(windows)]
+fn read_at(file: &fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buffer, offset)
+}
+#[cfg(unix)]
+fn sync(file: &fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if unsafe { fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+#[cfg(windows)]
+fn sync(file: &fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+// A new name in a directory is made durable by syncing the directory. Windows opens no directory
+// for that; NTFS journals the names in it.
+#[cfg(unix)]
+fn sync_dir(path: &std::path::Path) -> std::io::Result<()> {
+    sync(&fs::File::open(path)?)
+}
+#[cfg(windows)]
+fn sync_dir(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
 // Whether an open file is still the one at the path (its device and inode).
+#[cfg(unix)]
 fn same_file(file: &fs::File, path: &std::path::Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let open = file.metadata()?;
@@ -470,6 +641,20 @@ fn same_file(file: &fs::File, path: &std::path::Path) -> std::io::Result<bool> {
         Err(e) => Err(e),
     }
 }
+#[cfg(windows)]
+fn same_file(file: &fs::File, path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(win::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(here) => Ok(win::identity(&here)? == win::identity(file)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+#[cfg(unix)]
 fn run(mut command: Command, input: Option<Vec<u8>>, end: Instant) -> Option<(bool, Vec<u8>)> {
     use std::process::Stdio;
     if Instant::now() >= end {
@@ -486,6 +671,9 @@ fn run(mut command: Command, input: Option<Vec<u8>>, end: Instant) -> Option<(bo
         .spawn()
         .map_err(|e| log_error(&format!("hook subprocess spawn failed: {e}")))
         .ok()?;
+    let end_group = |child: &mut std::process::Child| unsafe {
+        kill(-(child.id() as i32), 9);
+    };
     let mut stdin = child.stdin.take()?;
     let _writer = std::thread::spawn(move || {
         if let Some(data) = input {
@@ -507,9 +695,7 @@ fn run(mut command: Command, input: Option<Vec<u8>>, end: Instant) -> Option<(bo
         }
         if Instant::now() >= end {
             if own_group {
-                unsafe {
-                    kill(-(child.id() as i32), 9);
-                }
+                end_group(&mut child);
             } else {
                 let _ = child.kill();
             }
@@ -521,14 +707,48 @@ fn run(mut command: Command, input: Option<Vec<u8>>, end: Instant) -> Option<(bo
     // A command can exit while a descendant still holds its pipe open.
     // Reap the private group and bound output collection by the same deadline.
     if own_group {
-        unsafe {
-            kill(-(child.id() as i32), 9);
-        }
+        end_group(&mut child);
     }
     let output = receive_output
         .recv_timeout(end.saturating_duration_since(Instant::now()))
         .ok()?;
     status.map(|success| (success, output))
+}
+/// Windows has no process groups: the command is in a job that ends it, and not what it started, at the
+/// deadline or when this process ends. A process it started may hold its stdout open, so its output is
+/// what the pipe holds once it has ended. A command Windows refuses a job for runs without one.
+#[cfg(windows)]
+fn run(command: Command, input: Option<Vec<u8>>, end: Instant) -> Option<(bool, Vec<u8>)> {
+    if Instant::now() >= end {
+        return None;
+    }
+    let hold = env::var_os("KAIUSAP_RECORD_ONLY").is_none();
+    let mut child = job::spawn(&command, job::Streams::Pipes, hold)
+        .map_err(|e| log_error(&format!("hook subprocess spawn failed: {e}")))
+        .ok()?;
+    if let Some(e) = &child.unheld {
+        log_error(&format!("hook subprocess runs without a job: {e}"));
+    }
+    let mut stdin = child.stdin.take()?;
+    let _writer = std::thread::spawn(move || {
+        if let Some(data) = input {
+            let _ = stdin.write_all(&data);
+        }
+    });
+    let mut output = Vec::new();
+    loop {
+        // Asked before the read, so that nothing written before it ended is missed.
+        let status = child.try_wait();
+        child.read(&mut output);
+        if let Some(code) = status {
+            return Some((code == 0, output));
+        }
+        if Instant::now() >= end {
+            child.end();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
 }
 fn python(
     args: &[std::ffi::OsString],
@@ -552,14 +772,11 @@ fn python(
         refuse("hook admission deadline reached before Python");
         return;
     }
-    let Some(exe) = env::current_exe()
-        .ok()
-        .and_then(|p| fs::canonicalize(p).ok())
-    else {
+    let Ok(exe) = installed() else {
         refuse("cannot locate hook Python");
         return;
     };
-    let mut command = Command::new(exe.parent().unwrap().join("python"));
+    let mut command = Command::new(interpreter(&exe));
     let now = Instant::now();
     let wall_now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -593,6 +810,24 @@ fn python(
         _ => refuse("hook Python failed or hard deadline reached (1 s for constant hooks)"),
     }
 }
+/// This executable's own path, links resolved. On Windows the resolved path's `\\?\` prefix is
+/// dropped for a drive path, since Python and the commands it starts are given this path.
+fn installed() -> std::io::Result<std::path::PathBuf> {
+    let path = fs::canonicalize(env::current_exe()?)?;
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        if plain.as_bytes().get(1) == Some(&b':') {
+            return Ok(std::path::PathBuf::from(plain));
+        }
+    }
+    Ok(path)
+}
+/// The Python interpreter installed beside this executable.
+fn interpreter(exe: &std::path::Path) -> std::path::PathBuf {
+    exe.parent()
+        .unwrap()
+        .join(if cfg!(windows) { "python.exe" } else { "python" })
+}
 fn safe_id(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -622,6 +857,11 @@ fn small_text(path: &std::path::Path, limit: u64) -> Option<String> {
     }
 }
 // A file's fingerprint as Python's hook state writes it: inode, size and nanosecond mtime.
+#[cfg(windows)]
+fn fingerprint(path: &std::path::Path) -> Option<String> {
+    stat(path).ok()
+}
+#[cfg(unix)]
 fn fingerprint(path: &std::path::Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let st = fs::File::open(path).ok()?.metadata().ok()?;
@@ -758,6 +998,11 @@ impl Engine<'_> {
 /// The 1 s given to committed work, from the hook's start: a constant hook's hard limit, and all of a
 /// screen handed to Python.
 const COMMITTED_MS: u64 = 1000;
+/// A constant hook handed to Python admits no new work after this from the hook's start. macOS and Linux
+/// get 100 ms, since Python and its imports alone can take most of 50 ms on a slower machine. On Windows
+/// most of it goes to starting Python and its imports, 0.35 s the first time after an install; what the
+/// native part does alone keeps its 50 ms everywhere.
+const HANDOVER_MS: u64 = if cfg!(windows) { 600 } else { 100 };
 
 fn hook(args: &[std::ffi::OsString]) {
     let started = Instant::now();
@@ -803,6 +1048,11 @@ fn hook(args: &[std::ffi::OsString]) {
     } else {
         started + std::time::Duration::from_millis(COMMITTED_MS)
     };
+    let handover_end = if start || record_only {
+        end
+    } else {
+        started + std::time::Duration::from_millis(HANDOVER_MS)
+    };
     // A screen event's input is read under the screen's 1 s, and input that doesn't come whole, or can't
     // be read or parsed, gets the part's no-input refusal; every other event's input is
     // read under its own deadline, and such input ends the hook with nothing printed.
@@ -838,14 +1088,14 @@ fn hook(args: &[std::ffi::OsString]) {
         }
     };
     let Some((name, part)) = found else {
-        python(args, input, end, hard_end, &at, false, started, None);
+        python(args, input, handover_end, hard_end, &at, false, started, None);
         return;
     };
     let Some(p) = std::str::from_utf8(&input).ok().and_then(fields) else {
         if no_input.is_some() {
             refuse_input("unrecognised hook input for a screen");
         } else {
-            python(args, input, end, hard_end, &at, false, started, None);
+            python(args, input, handover_end, hard_end, &at, false, started, None);
         }
         return;
     };
@@ -876,7 +1126,7 @@ fn hook(args: &[std::ffi::OsString]) {
     }
     match result {
         Records::Python => {
-            python(args, input, end, hard_end, &at, false, started, None);
+            python(args, input, handover_end, hard_end, &at, false, started, None);
             return;
         }
         Records::Done => return,
@@ -885,7 +1135,7 @@ fn hook(args: &[std::ffi::OsString]) {
     if part.clean(event, &p, &engine) {
         return;
     }
-    python(args, input, end, hard_end, &at, recorded, started, None);
+    python(args, input, handover_end, hard_end, &at, recorded, started, None);
 }
 
 fn main() {
@@ -899,19 +1149,27 @@ fn main() {
         hook(&args[1..]);
         return;
     }
-    let executable = match env::current_exe().and_then(fs::canonicalize) {
+    let executable = match installed() {
         Ok(path) => path,
         Err(error) => {
             eprintln!("kaiusap: cannot locate installed executable: {error}");
             std::process::exit(64);
         }
     };
-    let python = executable.parent().unwrap().join("python");
-    let error = Command::new(python)
-        .arg("-m")
-        .arg("kaiusap")
-        .args(args)
-        .exec();
+    let mut command = Command::new(interpreter(&executable));
+    command.arg("-m").arg("kaiusap").args(args);
+    #[cfg(unix)]
+    let error = command.exec();
+    // Windows has no exec: Python inherits this console and its streams, its exit code is this one's, and
+    // it ends when this process does.
+    #[cfg(windows)]
+    let error = {
+        job::notice_ctrl_c();
+        match job::spawn(&command, job::Streams::Own, true) {
+            Ok(child) => std::process::exit(child.wait_or_interrupt(1000) as i32),
+            Err(error) => error,
+        }
+    };
     eprintln!(
         "kaiusap: cannot start the installed Python interpreter: {error}. Reinstall kaiusap."
     );
@@ -981,12 +1239,11 @@ mod tests {
     }
     #[test]
     fn append_follows_a_file_replaced_while_it_waits() {
-        use std::os::fd::AsRawFd;
         let dir = std::env::temp_dir().join(format!("kaiusap-append-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("f.jsonl"), b"{\"a\": 1}\n").unwrap();
-        let held = OpenOptions::new().read(true).open(dir.join("f.jsonl")).unwrap();
-        assert_eq!(unsafe { flock(held.as_raw_fd(), 2) }, 0);
+        let held = Locked(OpenOptions::new().read(true).open(dir.join("f.jsonl")).unwrap());
+        assert!(try_lock(&held.0).unwrap());
         let root = dir.clone();
         let writer = std::thread::spawn(move || {
             append(&root, "f.jsonl", "{\"c\": 3}", Instant::now() + std::time::Duration::from_secs(5))
@@ -994,7 +1251,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         fs::write(dir.join("g"), b"{\"a\": 1}\n{\"b\": 2}\n").unwrap();
         fs::rename(dir.join("g"), dir.join("f.jsonl")).unwrap();
-        assert!(!same_file(&held, &dir.join("f.jsonl")).unwrap());
+        assert!(!same_file(&held.0, &dir.join("f.jsonl")).unwrap());
         drop(held);
         writer.join().unwrap().unwrap();
         assert_eq!(

@@ -9,6 +9,7 @@ is imported only by `serve()`, so no other verb pays for it.
 from dataclasses import replace
 import sys
 
+from . import system
 from .adapters import ADAPTERS, Identity, Providers
 from .cli import render
 from .core import SUGGESTION, Core, rule_lines
@@ -263,6 +264,8 @@ def main(argv):
     try:
         serve(argv[0])
     except ImportError as exc:
-        print(f"kaiusap: the MCP SDK isn't installed ({exc}). Reinstall kaiusap with uv tool install.", file=sys.stderr)
+        from .setup import INSTALL_WINDOWS
+        how = INSTALL_WINDOWS if system.WINDOWS else "uv tool install"
+        print(f"kaiusap: the MCP SDK isn't installed ({exc}). Reinstall kaiusap with {how}.", file=sys.stderr)
         return 1
     return 0

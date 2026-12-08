@@ -1,3 +1,5 @@
 include native/hook.rs
+include native/job.rs
+include native/launcher.rs
 include src/kaiusap/adapters/*.rs
 include scripts/kaiusap

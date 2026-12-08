@@ -79,9 +79,12 @@ class BuildPy(build_py):
 class BuildScripts(build_scripts):
     def run(self):
         Path(self.build_dir).mkdir(parents=True, exist_ok=True)
-        target = str(Path(self.build_dir) / 'kaiusap')
+        # Windows runs only a file named .exe as a program.
+        target = str(Path(self.build_dir) / ('kaiusap.exe' if os.name == 'nt' else 'kaiusap'))
         rustc(self.get_finalized_command('build').build_temp,
               '-C', 'opt-level=3', '-C', 'strip=symbols', '-o', target)
+        # The MSVC linker writes a debug file beside the program; the wheel takes the whole folder.
+        Path(target).with_suffix('.pdb').unlink(missing_ok=True)
         self.outfiles = [target]
 
     def get_outputs(self):

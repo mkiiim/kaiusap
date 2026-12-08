@@ -7,10 +7,11 @@ provider.
 `process_label` (its name in log lines), and resets `_processes = {}`, `_panes = None` and `_parents = None` at
 each call.
 """
-from datetime import datetime, timezone
+from datetime import datetime
 import re
 
-from .daemon import linux_start_time, time_locale_env
+from .. import system
+from .daemon import linux_start_time, time_locale_env, windows_facts
 
 PS = re.compile(r"^\s*(\w{3}\s+\w{3}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s*$")
 PANE_FORMAT = "\t".join(["#{pane_id}", "#{session_name}", "#{session_attached}", "#{pid}", "#{start_time}", "#{pane_pid}"])
@@ -26,14 +27,17 @@ class TerminalProcesses:
             return None
         if pid not in self._processes:
             self._processes[pid] = None
+            if windows_facts(self.run):
+                self._processes[pid] = system.process_started(pid)
+                return self._processes[pid]
             try:
                 started = linux_start_time(pid, self.run)
                 if not started:
                     code, out = self.run(["ps", "-ww", "-o", "lstart=", "-p", str(pid)], self.limit(2), time_locale_env())
                     match = PS.match(out.strip()) if not code else None
                     if match:
-                        local = datetime.strptime(" ".join(match[1].split()), "%a %b %d %H:%M:%S %Y").astimezone()
-                        started = local.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                        started = system.utc_text(
+                            datetime.strptime(" ".join(match[1].split()), "%a %b %d %H:%M:%S %Y").astimezone())
                 self._processes[pid] = started or None
             except (OSError, subprocess.TimeoutExpired, ValueError, TimeoutError) as exc:
                 self.store.log(f"{self.process_label} process {pid}: start time unreadable: {type(exc).__name__}: {exc}")
@@ -44,6 +48,8 @@ class TerminalProcesses:
         import subprocess
         if self._panes is None:
             self._panes = {}
+            if windows_facts(self.run):
+                return self._panes
             try:
                 code, out = self.run(["tmux", "-L", "default", "list-panes", "-a", "-F", PANE_FORMAT], self.limit(2), None)
                 if not code:
@@ -63,6 +69,8 @@ class TerminalProcesses:
         def check(pane_pid):
             if type(pid) is not int or pid <= 0:
                 return False
+            if self._parents is None and windows_facts(self.run):
+                self._parents = {child: row[0] for child, row in (system.processes() or {}).items()}
             if self._parents is None:
                 code, out = self.run(["ps", "-A", "-o", "pid=,ppid="], self.limit(2), None)
                 if code:

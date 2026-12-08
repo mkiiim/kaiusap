@@ -173,6 +173,10 @@ fn record(
     if !uuid(&sid) {
         return Some(true);
     }
+    // Windows has no tmux, so there are no panes to scan.
+    if cfg!(windows) {
+        return Some(true);
+    }
     // The pane scan: one list-panes call, no `ps`.
     let mut command = Command::new("tmux");
     command.args(["-L","default","list-panes","-a","-F","#{pane_id}\t#{session_name}\t#{session_attached}\t#{pane_pid}\t#{pane_tty}\t#{pid}\t#{start_time}\t#{pane_title}"]);

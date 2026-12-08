@@ -4,7 +4,7 @@ All process and tmux calls use an injectable runner, and inbox sockets an
 injectable socket factory. The transcript reads are the bounded continued-in
 lookup when a fork starts and `sessions`' context use, from the transcript's end.
 """
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import os
 import re
@@ -12,8 +12,10 @@ import time
 
 from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, tmux
 from .shell import bash_verbs
-from .daemon import linux_start_time, run_command, time_locale_env
+from .daemon import linux_start_time, time_locale_env, windows_args, windows_facts
 from ..errors import Error
+from .. import system
+from ..system import run_command
 # The store, the model, the notice and pathlib are imported by the methods that use them, so the hook entry
 # can ask this class for its events and its PreToolUse screen without importing the store (the
 # spawned-agent screen is decided before any store work).
@@ -54,7 +56,7 @@ BRANCH_TITLE = re.compile(r".* \(Branch \d+\)")
 SETUP_PLUGIN, SETUP_VERSION = 1, 5
 MIN_CLAUDE = (2, 1, 224)
 CLAUDE_VERSION_LIMIT = 5  # seconds for `claude --version`
-INSTALL_MARKETPLACE = "claude plugin marketplace add {repo}"
+INSTALL_MARKETPLACE = "claude plugin marketplace add {marketplace}"
 INSTALL_PLUGIN = "claude plugin install kaiusap@kaiusap"
 # `activity`: the record-only hooks, whose records the native part writes (claude.rs) and `activity` reads.
 ACTIVITY_EVENTS = frozenset({"PermissionRequest", "Stop", "StopFailure", "Elicitation"})
@@ -63,12 +65,6 @@ ASKS = {"PermissionRequest", "Elicitation"}
 STOPS = {"Stop", "StopFailure"}
 INTERRUPT = "[Request interrupted by user"
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]+")
-
-
-def claude_version(text):
-    """(major, minor, patch) from `claude --version`'s output (`2.1.318 (Claude Code)`), or None."""
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
-    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def teammate(args):
@@ -105,12 +101,11 @@ def transcript_marks(path):
     """`activity`'s reading of a transcript's end: (the newest dated line's time, (the newest top-level user
     line's time, that line) or None), or None when the transcript can't be read or holds no line. A compaction
     summary isn't a prompt: Claude writes it as a user line once compaction ends, with no turn after it."""
-    from ..store import instant
     dated, seen = None, False
     for line in tail_records(path):
         seen = True
         try:
-            at = instant(line["timestamp"])
+            at = datetime.fromisoformat(line["timestamp"])
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         dated = dated or at
@@ -164,7 +159,7 @@ class ClaudeAdapter:
         """Installed when `installed_plugins.json` lists kaiusap@kaiusap, `known_marketplaces.json` has the
         marketplace, and the user settings enable the plugin, as `claude plugin install` writes them (2.1.318)."""
         from pathlib import Path
-        from ..setup import MARKETPLACE, PLUGIN_ID, read_json, short
+        from ..setup import MARKETPLACE, PLUGIN_ID, read_json
         claude_dir = Path(setup.environ.get("CLAUDE_CONFIG_DIR") or setup.home / ".claude")
         plugins_dir = Path(setup.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR") or claude_dir / "plugins")
         plugins = read_json(plugins_dir / "installed_plugins.json")
@@ -175,7 +170,8 @@ class ClaudeAdapter:
         settings = read_json(claude_dir / "settings.json")
         enabled = (settings.get("enabledPlugins") or {}).get(PLUGIN_ID) if isinstance(settings, dict) else None
         if installed and known and enabled is True:
-            return setup.item("Claude plugin", True, f"{PLUGIN_ID} is installed in {short(claude_dir)}")
+            return setup.item("Claude plugin", True,
+                              f"{PLUGIN_ID} is installed in {system.short(claude_dir, setup.home)}")
         problems, steps = [], []
         if not known:
             problems.append(f"the marketplace {MARKETPLACE} isn't added")
@@ -184,25 +180,28 @@ class ClaudeAdapter:
             problems.append(f"{PLUGIN_ID} isn't installed")
             steps.append(INSTALL_PLUGIN)
         elif enabled is not True:
-            problems.append(f"{PLUGIN_ID} isn't enabled in {short(claude_dir / 'settings.json')} (enabledPlugins)")
+            problems.append(f"{PLUGIN_ID} isn't enabled in {system.short(claude_dir / 'settings.json', setup.home)} "
+                            "(enabledPlugins)")
         return setup.item("Claude plugin", False, "; ".join(problems), setup.command(*steps) or "claude plugin enable kaiusap@kaiusap")
 
     @staticmethod
     def setup_version(setup):
         """`claude --version` 2.1.224 or later, 5 s."""
-        import shutil
         import subprocess
         absent = setup.item("Claude Code version", False, "claude isn't on the PATH",
                             "Install Claude Code 2.1.224 or later (https://claude.ai/install.sh) and put claude on the PATH.")
-        if not shutil.which("claude", path=setup.environ.get("PATH", "")):
+        if not system.which("claude", setup.environ.get("PATH", "")):
             return absent
         try:
             code, out = setup.run(["claude", "--version"], CLAUDE_VERSION_LIMIT, setup.environ)
         except subprocess.TimeoutExpired:
             return setup.item("Claude Code version", False, f"claude --version didn't finish in {CLAUDE_VERSION_LIMIT} s", "claude update")
+        except UnicodeDecodeError:
+            return setup.item("Claude Code version", False, "claude --version printed text that isn't UTF-8", "claude update")
         except (OSError, ValueError):
             return absent
-        version = claude_version(out) if code == 0 else None
+        from ..setup import parse_version
+        version = parse_version(out) if code == 0 else None
         if version is None:
             return setup.item("Claude Code version", False, f"claude --version exited {code} without a version", "claude update")
         text = ".".join(map(str, version))
@@ -271,14 +270,20 @@ class ClaudeAdapter:
             return None
         if pid not in self._processes or refresh:
             self._processes[pid] = None
+            if windows_facts(self.run):
+                started = system.process_started(pid)
+                table = system.processes() if started else None
+                args = windows_args(pid, table) if table else None
+                self._processes[pid] = (started, args) if started and args is not None else None
+                return self._processes[pid]
             try:
                 code, out = self.run(["ps", "-ww", "-o", "lstart=,args=", "-p", str(pid)], self.limit(2), time_locale_env())
                 match = PS.match(out.strip()) if not code else None
                 if match:
                     started = linux_start_time(pid, self.run)  # /proc on Linux, else `lstart`
                     if not started:
-                        local = datetime.strptime(" ".join(match[1].split()), "%a %b %d %H:%M:%S %Y").astimezone()
-                        started = local.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                        started = system.utc_text(
+                            datetime.strptime(" ".join(match[1].split()), "%a %b %d %H:%M:%S %Y").astimezone())
                     self._processes[pid] = (started, match[2])
             except (OSError, subprocess.TimeoutExpired, ValueError):
                 pass
@@ -319,10 +324,18 @@ class ClaudeAdapter:
         self._deadline = deadline
         ancestors = []
         pid = os.getppid() if parent_pid is None else parent_pid
-        for _ in range(3):
+        # On Windows more processes stand between the server and Claude: Git Bash's sh and bash, which run
+        # the plugin's launcher, the native entry, which starts Python instead of becoming it, and a venv's
+        # python.exe, which starts the base interpreter. Each ancestor is checked against the listing below.
+        windows = windows_facts(self.run)
+        table = (system.processes() or {}) if windows else None
+        for _ in range(10 if windows else 3):
             if not pid or pid in ancestors:
                 break
             ancestors.append(pid)
+            if windows:
+                pid = table.get(pid, (None,))[0]
+                continue
             try:
                 code, out = self.run(["ps", "-o", "ppid=", "-p", str(pid)], self.limit(2), None)
                 pid = int(out.strip()) if not code else None
@@ -435,6 +448,21 @@ class ClaudeAdapter:
                 native()
             event["prompt_record"] = None
         self.record(event, deadline)
+        if system.WINDOWS and event.get("kind") in SOURCES:
+            self.keep_token(event, deadline)
+
+    def keep_token(self, event, deadline):
+        """Windows: keep the session's inbox token for the senders (claude_tokens). A failure is logged,
+        without the token, and leaves the session unreachable until its next start."""
+        from . import claude_tokens
+        token = self.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
+        if not (token and event.get("socket") and event.get("pid") and event.get("process_started_at")):
+            return
+        try:
+            claude_tokens.keep(self.store, event["session_id"], event["pid"], event["process_started_at"],
+                               event["socket"], token, deadline)
+        except (OSError, TimeoutError) as exc:
+            self.store.log(f"Claude inbox token not kept: {type(exc).__name__}")
 
     def record(self, event, deadline=None):
         if event and event.get("prompt_record"):
@@ -451,10 +479,9 @@ class ClaudeAdapter:
         return self.store.adapter_dir(self.provider) / "last" / (session_id + ".json")
 
     def index(self, session_id):
-        from ..store import instant
         try:
-            value = json.loads(self.index_path(session_id).read_text())
-            instant(value["at"])
+            value = json.loads(system.read_text(self.index_path(session_id)))
+            datetime.fromisoformat(value["at"])
             value["cwd"], value["transcript"]
             return value
         except (OSError, ValueError, KeyError, TypeError):
@@ -462,10 +489,9 @@ class ClaudeAdapter:
 
     def update_index(self, record):
         """Called under the starts.jsonl append lock, right after the record's append."""
-        from ..store import instant
         path = self.index_path(record["session_id"])
         previous = self.index(record["session_id"])
-        if previous and instant(previous["at"]) >= instant(record["at"]):
+        if previous and datetime.fromisoformat(previous["at"]) >= datetime.fromisoformat(record["at"]):
             return
         self.store.write_json(path, {k: record[k] for k in ("at", "cwd", "transcript")})
 
@@ -482,6 +508,8 @@ class ClaudeAdapter:
         import subprocess
         if self._panes is None:
             self._panes = {}
+            if windows_facts(self.run):
+                return self._panes
             try:
                 code, out = self.run(["tmux", "-L", "default", "list-panes", "-a", "-F", PANE_FORMAT], self.limit(2), None)
                 if not code:
@@ -548,11 +576,21 @@ class ClaudeAdapter:
             if pane:
                 result["panes"] = [pane]
                 result["detached"] = not pane["attached"]
-        if not record or not record.get("socket") or not Path(record["socket"]).exists():
+        if not record or not record.get("socket") or not self.inbox_ready(record):
             return {**result, "reason_code": "no_socket"}
         if result["detached"] and not load_settings(self.store)["wake_detached"]:
             result["reason_code"] = "detached"
         return result
+
+    def inbox_ready(self, record):
+        """Whether the record's inbox is there to post to: the socket file, or on Windows the named pipe
+        and the session's kept token (a session that started before its token was kept has none)."""
+        from pathlib import Path
+        if not system.is_pipe(record["socket"]) or self.socket_factory is not None:
+            return Path(record["socket"]).exists()
+        from . import claude_tokens
+        return system.pipe_exists(record["socket"]) and bool(
+            claude_tokens.token(self.store, record["session_id"], record["socket"]))
 
     def liveness(self, session_key):
         from ..model import handles, held
@@ -603,9 +641,21 @@ class ClaudeAdapter:
     def post_line(self, path, frame, sent):
         """Write one frame as one line to an inbox socket, with no auth line, and close it: connecting
         2 s, writing the line and closing 5 s, each capped by the time left. `sent[0]` counts the bytes
-        written, so the caller can tell a failure before any of the line from one after part of it."""
+        written, so the caller can tell a failure before any of the line from one after part of it.
+        On Windows the inbox is a named pipe, and the frame follows an auth line with the session's token."""
         import socket
         data = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        if system.is_pipe(path) and self.socket_factory is None:
+            from . import claude_tokens
+            token = claude_tokens.token(self.store, frame["session_id"], path)
+            if not token:
+                raise ConnectionRefusedError("no inbox token is kept for this Claude session")
+            auth = (json.dumps({"type": "auth", "token": token}, separators=(",", ":")) + "\n").encode()
+            end = self.clock() + self.limit(7)
+            system.pipe_send(path, [auth, data], self.limit(2), lambda: self.limit(5, end), sent)
+            return
+        if self.socket_factory is None and not hasattr(socket, "AF_UNIX"):
+            raise ConnectionRefusedError(f"this system has no Unix sockets for the inbox {path}")
         connection = (self.socket_factory or socket.socket)(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             connection.settimeout(self.limit(2))
@@ -709,6 +759,8 @@ class ClaudeAdapter:
         processes (a helper's parent is the app), from one `ps` call. The session's own process is skipped:
         Claude's binary sits in a bundle of its own."""
         import subprocess
+        if windows_facts(self.run):
+            return None  # an app bundle is macOS's; the Claude app on Windows isn't recognised yet
         try:
             code, out = self.run(["ps", "-A", "-o", "pid=,ppid=,comm="], self.limit(2), None)
         except (OSError, subprocess.TimeoutExpired):
@@ -864,14 +916,17 @@ class ClaudeAdapter:
         def check(pane_pid):
             if type(pid) is not int or pid <= 0:
                 return False
-            code, out = self.run(["ps", "-A", "-o", "pid=,ppid="], self.limit(2), None)
-            if code:
-                raise ValueError(f"ps exited {code}")
-            parents = {}
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    parents[int(parts[0])] = int(parts[1])
+            if windows_facts(self.run):
+                parents = {child: row[0] for child, row in (system.processes() or {}).items()}
+            else:
+                code, out = self.run(["ps", "-A", "-o", "pid=,ppid="], self.limit(2), None)
+                if code:
+                    raise ValueError(f"ps exited {code}")
+                parents = {}
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        parents[int(parts[0])] = int(parts[1])
             target, current = int(pane_pid), pid
             for _ in range(64):
                 if current == target:
@@ -911,7 +966,6 @@ class ClaudeAdapter:
         process start; else `idle`. None for a spawned agent's key, a session that isn't live, no record since the
         process started (its hooks aren't loaded, or no turn has ended yet), or a transcript that can't be read."""
         from pathlib import Path
-        from ..store import instant
         from . import activity_reading
         if not session_key or "/" in session_key:
             return None
@@ -922,7 +976,7 @@ class ClaudeAdapter:
         process = self.process(status["entry"].get("pid"))
         if not process or not process[0]:
             return None
-        started = instant(process[0])
+        started = datetime.fromisoformat(process[0])
         record = status.get("record") if (status.get("record") or {}).get("transcript") else self.store.latest(
             "sessions/starts.jsonl", lambda r: r.get("provider") == "claude" and r.get("session_id") == sid
             and isinstance(r.get("transcript"), str))
@@ -932,7 +986,7 @@ class ClaudeAdapter:
         asks, stop, newest = {}, None, None
         for row in self.store.rows(ACTIVITY_FILE, reverse=True):
             try:
-                at = instant(row["at"])
+                at = datetime.fromisoformat(row["at"])
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
             if at < started:
@@ -1185,7 +1239,6 @@ class ClaudeAdapter:
 
     def follow_start(self, event, store):
         from ..model import handles, held
-        from ..store import instant
         self._deadline = event.get("deadline")
         self._listing = None
         bindings = handles(store)
@@ -1315,7 +1368,7 @@ class ClaudeAdapter:
     @staticmethod
     def continued(path, session_id):
         try:
-            with open(path, "rb") as stream:
+            with system.stream(path, "rb") as stream:
                 size = stream.seek(0, os.SEEK_END)
                 stream.seek(max(0, size - 65536))
                 tail = stream.read(65536)

@@ -1,10 +1,16 @@
-"""A fake Codex daemon (WebSocket JSON-RPC over a temporary Unix socket) and a fake `codex` executable."""
+"""A fake Codex daemon (WebSocket JSON-RPC over a temporary Unix socket) and a fake `codex` program.
+
+On Windows, which has no Unix sockets in Python, the daemon listens on a local TCP port written in the
+socket's file, and the fake `codex`'s `app-server proxy` carries stdio to that port.
+"""
 import json
 import os
-import stat
 import threading
 
-from websockets.sync.server import unix_serve
+from fake_program import fake_program
+from websockets.sync.server import serve, unix_serve
+
+from kaiusap import system
 
 
 class FakeDaemon:
@@ -26,7 +32,12 @@ class FakeDaemon:
         self.closed = threading.Event()
         self.active = set()
         self.condition = threading.Condition()
-        self.server = unix_serve(self.handle, path)
+        if system.WINDOWS:
+            self.server = serve(self.handle, "127.0.0.1", 0)
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(str(self.server.socket.getsockname()[1]))
+        else:
+            self.server = unix_serve(self.handle, path)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -119,18 +130,17 @@ class FakeDaemon:
                 self.condition.notify_all()
 
 
-def fake_codex(directory, socket_path, version="0.166.0", env_file=None, exit_code=0, output=None):
-    """Write a fake `codex` executable into `directory` that prints `daemon version` JSON."""
+def fake_codex(directory, socket_path, version="0.166.0", env_file=None, exit_code=0, output=None, fail_if=None):
+    """Write a fake `codex` program into `directory` (fake_codex_cli.py runs it) that prints `daemon version` JSON;
+    it exits 1 whenever the file `fail_if` exists."""
     directory.mkdir(parents=True, exist_ok=True)
-    script = directory / "codex"
     payload = output if output is not None else json.dumps({"status": "running", "backend": "pid", "managedCodexPath": "codex",
                                                               "managedCodexVersion": version, "socketPath": str(socket_path),
                                                               "cliVersion": version, "appServerVersion": version})
-    lines = ["#!/bin/sh"]
-    if env_file:
-        lines.append(f"/usr/bin/env > {env_file}")
-    lines.append(f"/bin/cat <<'JSON'\n{payload}\nJSON")
-    lines.append(f"exit {exit_code}")
-    script.write_text("\n".join(lines) + "\n")
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
-    return script
+    config = directory / "codex-fake.json"
+    config.write_text(json.dumps({"payload": payload, "exit_code": exit_code,
+                                  "fail_if": str(fail_if) if fail_if else None,
+                                  "env_file": str(env_file) if env_file else None}), encoding="utf-8")
+    cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_codex_cli.py")
+    return fake_program(directory, "codex", f"import runpy\nsys.argv[1:1] = [{str(config)!r}]\n"
+                                            f"runpy.run_path({cli!r}, run_name='__main__')")

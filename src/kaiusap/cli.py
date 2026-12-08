@@ -9,7 +9,8 @@ from .build import label
 from .core import PLAIN_SHELL_STOP, SUGGESTION, Core, VERBS, rule_lines
 from .errors import Error, store_error
 from .model import FIELDS
-from .store import Store, instant
+from .store import Store
+from .system import local
 
 FLAGS = FIELDS | {"to", "subject", "reply_needed", "all", "sent", "reason", "since", "preview", "confirmed"}
 ALLOWED = {
@@ -70,7 +71,7 @@ def parse(argv, stdin):
                     value = stdin.read()
                 elif value.startswith("@"):
                     try:
-                        value = Path(value[1:]).read_text()
+                        value = Path(value[1:]).read_text(encoding="utf-8")
                     except (OSError, UnicodeError):
                         raise Error("Field file could not be read. Check its path and encoding.", 64) from None
             if key == "reply_needed":
@@ -92,10 +93,6 @@ def parse(argv, stdin):
     if verb in {"send", "reply"}:
         args["fields"] = {k: args.pop(k) for k in list(args) if k in FIELDS}
     return verb, args
-
-
-def local(at, format="%Y-%m-%d %H:%M"):
-    return instant(at).astimezone().strftime(format)
 
 
 def column(value):

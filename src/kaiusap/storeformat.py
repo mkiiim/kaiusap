@@ -5,12 +5,12 @@ file is format 1, as every store before it was. kaiusap's commands and hooks nev
 they write `store.json` only to create it, at format 1, in a store that lacks it, and refuse to write to a
 store whose format is newer than `STORE_FORMAT`. Only the installer upgrades a store, through `migrate`.
 """
-import fcntl
 import json
 import os
 from pathlib import Path
 
 from .errors import Error
+from . import system
 
 STORE_FORMAT = 1  # the format this kaiusap reads and writes
 LEGACY_FORMAT = 1  # the format of a store with no store.json
@@ -41,7 +41,7 @@ def read_format(root, warnings=None):
     JSON, not an object, or `format` missing or not a positive integer) is `(1, None)` too, with a warning
     appended to `warnings` when a list is given; it is never rewritten. `written_by` is None unless a string."""
     try:
-        text = (Path(root) / FILE).read_text()
+        text = system.read_text(Path(root) / FILE)
     except FileNotFoundError:
         return LEGACY_FORMAT, None
     try:
@@ -66,65 +66,25 @@ def check(root, warnings=None):
     return found
 
 
-def _sync(fd, warn):
-    """fsync; with `warn` (the Store's), a failure is its warning, as for the store's other flushes."""
-    try:
-        os.fsync(fd)
-    except OSError as exc:
-        if warn is None:
-            raise
-        warn(exc)
-
-
-def _sync_dir(path, warn=None):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        _sync(fd, warn)
-    finally:
-        os.close(fd)
-
-
-def _temporary(root, value, warn=None):
-    """A synced temporary file in `root` holding `value` as store.json's text; its path."""
-    from .store import identifier
-    temp = Path(root) / (".tmp-" + FILE + "-" + identifier())
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        data = (json.dumps(value) + "\n").encode()
-        while data:
-            data = data[os.write(fd, data):]
-        _sync(fd, warn)
-    finally:
-        os.close(fd)
-    return temp
-
-
 def create(root, warn=None):
     """Write store.json at format 1 in a store that lacks it, never over one: a temporary file linked into
     place, so concurrent writers each try once and the first wins. True when this call created it. With
     `warn`, a failed flush is a warning, not an error."""
     from .build import version
-    temp = _temporary(root, {"format": LEGACY_FORMAT, "written_by": version()}, warn)
+    data = (json.dumps({"format": LEGACY_FORMAT, "written_by": version()}) + "\n").encode()
     try:
-        try:
-            os.link(temp, Path(root) / FILE)
-        except FileExistsError:
-            return False
-        _sync_dir(root, warn)
-        return True
-    finally:
-        temp.unlink(missing_ok=True)
+        system.write_file(Path(root) / FILE, data, mode=0o600, only_new=True, warn=warn, sync_folder=True)
+    except FileExistsError:
+        return False
+    return True
 
 
 def write_format(root, found):
     """Replace store.json with format `found`, written by this kaiusap: a synced temporary file renamed over it."""
     from .build import version
-    temp = _temporary(root, {"format": found, "written_by": version()})
-    try:
-        os.replace(temp, Path(root) / FILE)
-        _sync_dir(root)
-    finally:
-        temp.unlink(missing_ok=True)
+    from .store import Store
+    data = (json.dumps({"format": found, "written_by": version()}) + "\n").encode()
+    system.write_file(Path(root) / FILE, data, log=Store(root).log, mode=0o600, sync_folder=True)
 
 
 def migrate(root, to=STORE_FORMAT):
@@ -137,9 +97,9 @@ def migrate(root, to=STORE_FORMAT):
         raise Error(f"This kaiusap can't migrate a store to format {to}; it knows formats 1 to {STORE_FORMAT}.")
     if not root.is_dir():
         raise Error(f"No store at {root} to migrate.", 3)
-    fd = os.open(root / "lock", os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = system.open(root / "lock", os.O_RDWR | os.O_CREAT | os.O_APPEND | system.BINARY, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        system.lock(fd)
         current, _ = read_format(root)
         if to < current:
             raise Error(f"The store is format {current}; it can't be migrated back to format {to}. "
@@ -153,4 +113,4 @@ def migrate(root, to=STORE_FORMAT):
             write_format(root, to)
         return current, to
     finally:
-        os.close(fd)
+        system.close(fd)

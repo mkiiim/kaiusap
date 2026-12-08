@@ -6,9 +6,10 @@ import time
 
 from .adapters import UnavailableProvider, display_name
 from .errors import Error, blocked
+from . import system
 from .model import PERSONAS, MailView, handles, held, last_directory, load_settings, open_offers, preview as preview_of, prompted_since, validate
 from .notice import paste_line
-from .store import identifier, instant, now
+from .store import identifier, now
 
 REASONS = {"paused": "deliveries are paused", "limit": "a loop limit was reached",
            "offer_pending": "the conversation holding this handle may have moved, and kaiusap is waiting for the user's answer there",
@@ -57,6 +58,12 @@ VERBS = {
     "version": "Show which kaiusap this is: its version, commit, commit date and whether it was built with uncommitted changes.",
     "setup": "Check what is installed, read-only; print the command or line for each missing piece.",
 }
+
+
+def resume_text(command):
+    """How to carry on as the assistant of a session that isn't running: resume it, with `command` when known."""
+    return ("That session isn't running; its earlier messages stay with it. To carry on as that assistant "
+            "instead, resume it" + (f": {command}." if command else " from its provider's own list."))
 
 
 class Core:
@@ -244,7 +251,6 @@ class Core:
     def open_offer(self, handle, previous):
         """An offer to this session of `handle` from the session holding it, still open: no later move of the
         handle, and this session hasn't started again since. None otherwise."""
-        from .model import open_offers
         offers = open_offers(self.store, offered=handle, session_key=self.identity.session_key, source=previous["session_key"])
         return offers[0] if offers else None
 
@@ -265,8 +271,7 @@ class Core:
             if not self.open_mail(previous["session_key"]):
                 return None
             command = (location or {}).get("command")
-            return ("That session isn't running; its earlier messages stay with it. To carry on as that assistant "
-                    "instead, resume it" + (f": {command}." if command else " from its provider's own list."))
+            return resume_text(command)
         # A released handle: its last persona, if it still has open mail and holds no handle now.
         from .model import Personas, binding_history
         ended, _ = binding_history(self.store)
@@ -279,8 +284,7 @@ class Core:
         if self.holder_live({"session_key": persona}):
             return f"{handle}'s last session holds no handle now; its earlier messages stay with it."
         command = self.provider.where(persona).get("command")
-        return ("That session isn't running; its earlier messages stay with it. To carry on as that assistant "
-                "instead, resume it" + (f": {command}." if command else " from its provider's own list."))
+        return resume_text(command)
 
     def handle_line(self, handle, reason):
         identity = self.identity
@@ -410,14 +414,13 @@ class Core:
         """Under the global lock: the reason a delivery isn't attempted, or None."""
         if self.store.paused:
             return "paused"
-        from .model import open_offers
         if open_offers(self.store, offered=message["to"]["handle"], source=message["to"]["session_key"]):
             # An offer of this handle is open, so its conversation may have moved; nothing is woken.
             return "offer_pending"
         settings = self.settings()
         if message["depth"] > settings["max_depth"]:
             return "limit"
-        since = (instant(at) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        since = system.utc_text(datetime.fromisoformat(at) - timedelta(hours=1), "auto")
         view = MailView(self.store, since)
         pair = {message["from"]["handle"], message["to"]["handle"]}
         total = between = 0
@@ -487,9 +490,9 @@ class Core:
         # Unnarrowed: a change can land on an old message (MailView's `since` drops older files).
         view = MailView(self.store)
         rows = []
-        for message in sorted(view.messages, key=lambda m: (instant(m["created"]), m["id"])):
+        for message in sorted(view.messages, key=lambda m: (datetime.fromisoformat(m["created"]), m["id"])):
             changed_at = view.changed_at(message)
-            if cutoff is not None and instant(changed_at) <= cutoff:
+            if cutoff is not None and datetime.fromisoformat(changed_at) <= cutoff:
                 continue
             outcome, reason_code = view.outcome(message)
             rows.append({"id": message["id"], "at": message["created"],
@@ -583,7 +586,7 @@ class Core:
         if sandboxed:
             self.store.warnings.append("This shell can't see its session's process, probably because of the session's sandbox; use the kaiusap tools instead.")
         try:
-            fd = os.open(self.store.root / "lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = system.open(self.store.root / "lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND | system.BINARY, 0o600)
             os.close(fd)
         except FileNotFoundError:
             pass

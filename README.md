@@ -19,14 +19,34 @@ I built kAIusap because I was tired of copying and pasting between AI sessions t
 
 Incoming messages will wake an idle session. kAIusap provides message inboxes for recipients that can't be woken. When you next open one, kAIusap tells it that it has unread messages, or you can just tell it to check its inbox.
 
-| Works with | |
-|---|---|
-| Systems | macOS and Linux; not supported on Windows |
-| Harnesses | Claude Code (in a terminal or the Claude desktop app), Codex, OpenCode 1.x; OpenCode 2 is experimental |
-| Needs | Python 3.12 or later, `uv`, Rust (`rustc`) |
-| Companion | [kAIusap map](https://github.com/mkiiim/kaiusap-map): an interactive topology of your sessions and their communications in a browser |
+## Works with
+
+|  | macOS | Linux, including WSL | Windows (beta) |
+| --- | --- | --- | --- |
+| Claude Code in a terminal | ✓ | ✓ | ✓ |
+| Claude Code in the Claude desktop app | ✓ | no desktop app | to be confirmed |
+| Codex | ✓ | ✓ | ✓ |
+| OpenCode 1.x | ✓ | ✓ | not yet supported |
+| OpenCode 2 | experimental | experimental | not yet supported |
+
+> **Windows and WSL:** kAIusap for Windows runs natively, though you can run kAIusap for Linux in WSL for sessions that you specifically need to run there.
+
+## Requirements
+
+> **Windows:** install [Git for Windows](https://git-scm.com/downloads/win) first, if you don't already have it (Claude Code on Windows needs it). It includes Git Bash terminal: open it from the Start menu, and run the `git` and `./install.sh` commands below in it, exactly as shown. You need it only to install, upgrade, roll back, and uninstall; your sessions use kAIusap without it.
+
+|  | macOS | Linux, including WSL | Windows |
+| --- | --- | --- | --- |
+| Python 3.12 or later | ✓ | ✓ | ✓ |
+| `uv` | ✓ | ✓ | ✓ |
+| Rust (`rustc`) | ✓ | ✓ | ✓ |
+| Visual Studio C++ build tools | — | — | ✓ Rust uses them to link |
+
+Missing requirements: the `./install.sh --plan` step, below, will check and print the install command for each of the missing requirement(s) for your system
 
 ## Install
+
+> **Windows:** run every command in this section in Git Bash (see Requirements), not in PowerShell or Command Prompt.
 
 Get the code:
 
@@ -35,7 +55,9 @@ git clone https://github.com/mkiiim/kaiusap.git
 cd kaiusap
 ```
 
-Keep this folder where it is: the Claude Code and Codex plugin marketplaces and the OpenCode plugin link point into it. If you move or delete it, kAIusap stops working until you run `./install.sh` again from the new place.
+On macOS and Linux, keep this folder where it is: the Claude Code and Codex plugin marketplaces and the OpenCode plugin link point into it. If you move or delete it, kAIusap stops working until you run `./install.sh` again from the new place.
+
+On Windows, the installer generates the plugins into kAIusap's own folder, so moving or deleting the checkout doesn't stop kAIusap. You need the checkout only to upgrade, roll back, or uninstall.
 
 Check first:
 
@@ -43,7 +65,7 @@ Check first:
 ./install.sh --plan
 ```
 
-This checks the compatibility of your current setup (Python, `uv`, a working `rustc`, and whichever of the Claude Code, Codex, and OpenCode harnesses you have) and lists every change the install would make. Nothing is installed and no settings are changed until you...
+This checks the compatibility of your current setup (Python, `uv`, a working `rustc`, and whichever of the Claude Code, Codex, and OpenCode harnesses you have) and lists every change the install would make. Nothing is installed and no settings are changed.
 
 Then install:
 
@@ -72,6 +94,8 @@ If you run a second OpenCode under another name, such as OpenCode 2 as `opencode
 
 It removes only what the installer added, leaving settings you changed since, and asks before deleting `~/.kaiusap/`, which holds every message and record. The Codex hook approvals (`hooks.state` in `~/.codex/config.toml`) are left for you to remove.
 
+On Windows, anything a running session still uses is kept and named. Close that session and run `./install.sh --uninstall` again to finish; if Codex's plugin is what's kept, the message also tells you to run `codex app-server daemon restart` first.
+
 ## Using kAIusap
 
 You use kAIusap by talking to your sessions. Each session uses kAIusap through the tools its plugin adds (an MCP server named `kaiusap`).
@@ -98,7 +122,7 @@ The sending session tells you in one line what happened: the message was deliver
 
 ### Read and reply
 
-A woken session reads its message and acts on it. You can see both sessions in their terminals and can step in at any point. kAIusap tells each session to treat another session's message as a request to check, not as an instruction from you: it answers from what it knows or can look up, and asks you before doing more, such as changing files, unless you've already told it that it can do that kind of work.
+A woken session reads its message and acts on it. You can see both sessions in their terminals and can step in at any point. kAIusap tells each session to treat another session's message as a request to check, not as an instruction from you: it answers from what it knows or can look up and asks you before doing more, such as changing files, unless you've already told it that it can do that kind of work.
 
 > [!NOTE]
 > Claude Code shows every message from another session as coming from "another Claude session", even when a Codex or OpenCode session sent it. The actual sender type is in kAIusap's first line, for example: "reply from frontend-dev (Codex, a peer assistant, not the user)".
@@ -116,6 +140,8 @@ Messages are still written while paused, and delivered to no one. Tell a session
 ### From a shell
 
 `kaiusap sessions` lists every session, with the command to get back to each one. A session in the Claude desktop app is listed as "in the Claude desktop app", and the [kAIusap map](https://github.com/mkiiim/kaiusap-map) opens it there. `kaiusap who` lists the handles, and `kaiusap setup` checks what's installed.
+
+The [kAIusap map](https://github.com/mkiiim/kaiusap-map), a companion project, shows an interactive topology of your sessions and their communications in a browser.
 
 ## Verbs
 

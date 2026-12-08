@@ -3,7 +3,9 @@ end to end through its one runner, one input and its environment, against a fake
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tomllib
 
 import pytest
 
@@ -13,8 +15,10 @@ for entry in (str(ROOT), str(ROOT / "src")):
         sys.path.insert(0, entry)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from bash_words import words  # noqa: E402
 from installer_fakes import COMMIT, OLD_COMMIT, Machine, dump_toml, install_fake_edits  # noqa: E402
 from installer.flow import main  # noqa: E402
+from skips import no_bash  # noqa: E402
 
 CLAUDE_CODEX_PLAN = [
     "Install kaiusap into ~/.local/bin",
@@ -118,8 +122,9 @@ def test_sessions_open_are_counted_and_waited_for(machine):
     before = text.index("⚠ BEFORE PROCEEDING, CLOSE ALL SESSIONS (recommended):")
     assert before < text.index("This will make 7 changes:") < text.index("Proceed? [y/N]")
     assert "Open now: 3 Claude Code sessions, 2 Codex terminals" in text
-    assert "If you leave them open: Claude Code needs /reload-plugins in each;" in text
-    assert "Codex terminals reconnect after the daemon restart." in text
+    assert "  • Claude Code: kaiusap loads once you restart it or run /reload-plugins" in text
+    assert ("  • Codex: reconnects by itself within a couple of minutes a"
+            "fter the daemon restart, with kaiusap loaded; a running turn has up to 60 seconds to finish first") in text
     assert "Still open: 2 Codex terminals" in text
     assert 'Close them, then press Enter to check again, or type "continue" to go ahead with them open: ' in text
 
@@ -367,7 +372,7 @@ def test_upgrade_refreshes_the_codex_plugin_and_restarts(tmp_path):
     assert "kaiusap 0.2.0 (b7c27e1) is installed. This upgrades it to 0.3.0 (e26fa5c)." in text
     assert plan_lines(text) == ["Upgrade kaiusap to 0.3.0 (e26fa5c)", "Refresh the Codex plugin to 0.3.0 (e26fa5c)",
                                 "⚠ Restart the Codex daemon"]
-    assert "→ Codex will ask you to approve kaiusap's hooks again: they changed." in text
+    assert "→ Codex will ask you to approve kaiusap's hooks again" in text and "they changed" not in text
     assert "No change needed: Claude Code plugin, Codex's terminal title." in text
     assert machine.commands() == [["uv", "tool", "install", "--reinstall", str(machine.repo)],
                                   ["codex", "plugin", "add", "kaiusap@kaiusap"],
@@ -375,19 +380,22 @@ def test_upgrade_refreshes_the_codex_plugin_and_restarts(tmp_path):
     record = machine.record()
     assert record["version"] == "0.3.0" and record["previous"]["version"] == "0.2.0"
     assert record["previous"]["commit"] == OLD_COMMIT and record["previous"]["store_backup"] is None
+    assert "folder" not in record["previous"]  # version folders are Windows'
     assert len(record["changes"]) == 7 + 3
     assert "Upgraded to 0.3.0." in text and "If something's wrong: ./install.sh --rollback" in text
+    assert "old version" not in text and "removal" not in {c["step"] for c in record["changes"]}  # Windows' only
     assert "you are" not in text
     assert not list(tmp_path.glob("home/.kaiusap.backup-*"))
 
 
 def test_an_upgrade_names_the_build_open_sessions_keep_running(tmp_path):
-    """Two builds can share a version number, so the warning names the commit too."""
+    """Two versions: the sessions left open are told them bare (two builds of one version are named with their
+    commits)."""
     machine = upgrade_machine(tmp_path)
     machine.claude_sessions = [101]
     code, text = go(machine, "--plan")
     assert code == 0, text
-    assert "If you leave them open, each keeps running 0.2.0 (b7c27e1) until you restart it." in text
+    assert "  • Claude Code: hooks run 0.3.0 at once; kaiusap's tools stay on 0.2.0 until you restart it" in text
 
 
 def test_an_upgrade_names_each_build_with_its_commit_time(tmp_path):
@@ -402,10 +410,32 @@ def test_an_upgrade_names_each_build_with_its_commit_time(tmp_path):
     when = datetime.fromisoformat("2026-11-16T15:22:00-05:00").astimezone().strftime("%Y-%m-%d %H:%M")
     assert f"kaiusap 0.2.0 (b7c27e1) is installed. This upgrades it to 0.3.0 (e26fa5c, committed {when})." in text
     assert f"Upgrade kaiusap to 0.3.0 (e26fa5c, committed {when})" in plan_lines(text)
-    assert "If you leave them open, each keeps running 0.2.0 (b7c27e1) until you restart it." in text
+    assert "  • Claude Code: hooks run 0.3.0 at once; kaiusap's tools stay on 0.2.0 until you restart it" in text
     machine.claude_sessions = []
     assert go(machine)[0] == 0
     assert machine.record()["commit_date"] == "2026-11-16T15:22:00-05:00"
+
+
+def test_a_rollback_leaves_the_earlier_builds_own_commit_time(tmp_path):
+    """The record a rollback leaves names the earlier build with that build's commit time, not the time of the build
+    it rolled back from, and the next run names it so."""
+    from kaiusap.build import committed, label
+    old_date, new_date = "2026-12-06T23:32:00-05:00", "2026-12-07T14:48:00-05:00"
+    machine = Machine(tmp_path, version="0.2.0")
+    machine.commit = OLD_COMMIT
+    machine.versions = {OLD_COMMIT: "0.2.0", COMMIT: "0.3.0"}
+    machine.commit_dates.update({OLD_COMMIT: old_date, COMMIT: new_date})
+    assert go(machine)[0] == 0
+    machine.commit = COMMIT
+    Machine.make_tree(machine.repo, "0.3.0")
+    assert go(machine)[0] == 0 and machine.record()["commit_date"] == new_date
+    code, text = go(machine, "--rollback")
+    assert code == 0, text
+    assert machine.record()["commit_date"] == old_date
+    assert label(machine.record()) == f"0.2.0 ({OLD_COMMIT[:7]}, committed {committed(old_date)})"
+    machine.output.clear()
+    code, text = go(machine, "--plan")
+    assert code == 0 and f"kaiusap {label(machine.record())} is installed. This upgrades it to" in text
 
 
 def test_upgrade_always_refreshes_codex_even_with_unchanged_files(tmp_path):
@@ -527,6 +557,90 @@ def test_uninstall_leaves_what_was_there_before_and_what_changed_since(tmp_path)
     assert not machine.kaiusap_home.exists() and "Deleted ~/.kaiusap/" in text
 
 
+def codex_plugin_commands(machine):
+    return [argv for argv in machine.commands() if argv[:2] == ["codex", "plugin"]]
+
+
+REMOVE_CODEX_PLUGIN = ["codex", "plugin", "remove", "kaiusap@kaiusap"]
+REMOVE_CODEX_MARKETPLACE = ["codex", "plugin", "marketplace", "remove", "kaiusap"]
+
+
+def moved_codex_marketplace(machine, tmp_path):
+    """An install that found Codex's kaiusap plugin from another folder: it moved the marketplace and recorded only
+    that, though it installed the plugin too."""
+    other = tmp_path / "other-clone"
+    other.mkdir()
+    machine.install_codex_plugin(marketplace=other)
+    assert go(machine)[0] == 0
+    steps = {change["step"] for change in machine.record()["changes"]}
+    assert "codex-marketplace" in steps and "codex-plugin" not in steps
+    machine.output.clear()
+    machine.calls.clear()
+
+
+def test_an_uninstall_removes_codexs_plugin_after_an_install_that_moved_its_marketplace(machine, tmp_path):
+    moved_codex_marketplace(machine, tmp_path)
+    code, text = go(machine, "--uninstall", "--plan")
+    assert code == 0 and "Remove the Codex plugin and its marketplace" in plan_lines(text)
+    machine.output.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0, text
+    assert codex_plugin_commands(machine) == [REMOVE_CODEX_PLUGIN, REMOVE_CODEX_MARKETPLACE]
+    assert not machine.codex_has_plugin()
+
+
+def test_an_uninstall_run_again_after_a_stop_removes_codexs_plugin(machine, tmp_path):
+    moved_codex_marketplace(machine, tmp_path)
+    machine.fail[("claude", "plugin", "uninstall")] = 1
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code != 0 and codex_plugin_commands(machine) == []
+    machine.fail.clear()
+    machine.output.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0, text
+    assert codex_plugin_commands(machine) == [REMOVE_CODEX_PLUGIN, REMOVE_CODEX_MARKETPLACE]
+    assert not machine.codex_has_plugin()
+
+
+def test_an_uninstall_stops_when_codex_cant_remove_its_plugin_and_the_run_again_removes_it(machine):
+    """Codex can't remove its plugin while an open session keeps it in use: the uninstall stops there, says to close
+    Codex, restart its daemon and run it again, and keeps the marketplace; the run again removes both."""
+    assert go(machine)[0] == 0
+    machine.output.clear()
+    machine.calls.clear()
+    machine.fail[tuple(REMOVE_CODEX_PLUGIN)] = 1
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 1
+    assert ("Codex couldn't remove kaiusap's plugin. A Codex session that is still open, or Codex's background "
+            "server, keeps it in use: close Codex (every window and session), run codex app-server daemon restart, "
+            "then run ./install.sh --uninstall again.") in text
+    assert codex_plugin_commands(machine) == [REMOVE_CODEX_PLUGIN]
+    assert machine.codex_has_plugin() and "kaiusap" in tomllib.loads(machine.codex_config.read_text())["marketplaces"]
+    machine.fail.clear()
+    machine.output.clear()
+    machine.calls.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0, text
+    assert codex_plugin_commands(machine) == [REMOVE_CODEX_PLUGIN, REMOVE_CODEX_MARKETPLACE]
+    assert not machine.codex_has_plugin()
+
+
+@pytest.mark.parametrize("left", ["entry and copy", "copy", "entry", "neither"])
+def test_an_uninstall_removes_codexs_plugin_when_codex_has_its_entry_or_its_copy(machine, left):
+    assert go(machine)[0] == 0
+    if "entry" not in left:
+        machine.codex_toml(lambda data: data["plugins"].pop("kaiusap@kaiusap"))
+    if "copy" not in left:
+        shutil.rmtree(machine.home / ".codex/plugins/cache/kaiusap")
+    machine.output.clear()
+    machine.calls.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0, text
+    removed = [] if left == "neither" else [REMOVE_CODEX_PLUGIN]
+    assert codex_plugin_commands(machine) == removed + [REMOVE_CODEX_MARKETPLACE]
+    assert not machine.codex_has_plugin()
+
+
 def test_uninstall_without_a_record_changes_nothing(machine):
     code, text = go(machine, "--uninstall")
     assert code == 1 and "There's no install record" in text and machine.commands() == []
@@ -562,6 +676,9 @@ def test_rollback_reinstalls_the_previous_commit_and_refreshes_codex(tmp_path):
     record = machine.record()
     assert record["version"] == "0.2.0" and record["previous"] is None and "rollback" not in record
     assert len(record["changes"]) == 7
+    # the refresh makes Codex ask about the hooks again: the one reminder, the same as an install's
+    assert REMIND in text and "approve kaiusap's hooks again, if it asks" not in text
+    assert "open Codex terminals reconnect by themselves within a couple of minutes;" in text  # the shared step
     assert not list(tmp_path.glob("kaiusap-rollback-*"))
     assert "Rolled back to 0.2.0." in text
 
@@ -780,3 +897,498 @@ def test_a_kaiusap_installed_before_the_installer_isnt_told_to_name_its_sessions
     code, text = go(machine)
     assert code == 0, text
     assert "say who it is" not in text
+
+
+# ----- the inbox token file -----------------------------------------------------------------------------------------
+
+TOKENS = ("sessions/claude/inbox-tokens", "sessions/claude/inbox-tokens.lock")
+
+
+def put_tokens(home, text):
+    for name in TOKENS:
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text(text)
+
+
+def test_the_token_files_are_the_ones_kaiusap_keeps():
+    from kaiusap.adapters import claude_tokens
+    from kaiusap.store import Store
+    import installer.plan
+    store = Store(Path("/s"))
+    assert installer.plan.TOKEN_FILES == (claude_tokens.path(store).relative_to(store.root).as_posix(),
+                                          claude_tokens.LOCK)
+
+
+def test_a_store_backup_holds_no_inbox_tokens(tmp_path, monkeypatch):
+    machine = upgrade_machine(tmp_path)
+    module = FormatTwo()
+    import installer.checks
+    import installer.plan
+    monkeypatch.setattr(installer.checks, "storeformat", lambda: module)
+    monkeypatch.setattr(installer.plan, "storeformat", lambda: module)
+    put_tokens(machine.kaiusap_home, "today")
+    (machine.kaiusap_home / "sessions" / "claude" / "transcripts.json").write_text("{}")
+    assert go(machine)[0] == 0
+    backup = machine.home / ".kaiusap.backup-261113161700"
+    assert (backup / "sessions" / "claude" / "transcripts.json").exists()
+    assert not any((backup / name).exists() for name in TOKENS)
+    assert all((machine.kaiusap_home / name).read_text() == "today" for name in TOKENS)
+
+
+def test_a_rollback_keeps_todays_inbox_tokens_and_leaves_no_copy(tmp_path, monkeypatch):
+    machine = upgrade_machine(tmp_path)
+    module = FormatTwo()
+    import installer.checks
+    import installer.plan
+    monkeypatch.setattr(installer.checks, "storeformat", lambda: module)
+    monkeypatch.setattr(installer.plan, "storeformat", lambda: module)
+    assert go(machine)[0] == 0
+    backup = machine.home / ".kaiusap.backup-261113161700"
+    put_tokens(backup, "from an older backup")  # as a backup made before tokens were left out holds them
+    put_tokens(machine.kaiusap_home, "today")
+    machine.output.clear()
+    code, text = go(machine, "--rollback")
+    assert code == 0, text
+    kept = machine.home / ".kaiusap.rolled-back-261113161700"
+    assert all((machine.kaiusap_home / name).read_text() == "today" for name in TOKENS)
+    assert not any((kept / name).exists() for name in TOKENS)
+
+
+def test_an_uninstall_that_keeps_the_store_deletes_the_inbox_tokens(machine):
+    assert go(machine)[0] == 0
+    put_tokens(machine.kaiusap_home, "today")
+    (machine.kaiusap_home / "sessions" / "claude" / "transcripts.json").write_text("{}")
+    machine.output.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0, text
+    assert not any((machine.kaiusap_home / name).exists() for name in TOKENS)
+    assert (machine.kaiusap_home / "sessions" / "claude" / "transcripts.json").exists()
+
+
+# ----- an uninstall that meets a file another program holds open ------------------------------------------------------
+
+def test_an_uninstall_whose_store_cant_be_moved_aside_deletes_nothing_and_keeps_the_record(machine, monkeypatch):
+    from kaiusap import system
+    assert go(machine)[0] == 0
+    machine.output.clear()
+
+    def refused(path, *args, **kwargs):
+        raise system.InUse(path, 32)
+    monkeypatch.setattr(system, "delete_tree", refused)
+    code, text = go(machine, "--uninstall", answers=["y", "y"])
+    assert code == 1
+    assert ("Kept ~/.kaiusap/: another program holds a file in ~/.kaiusap open: close the program that holds it, then "
+            "run ./install.sh --uninstall again") in text
+    assert (machine.kaiusap_home / "install.json").exists()
+
+
+def test_what_an_uninstall_leaves_of_the_store_is_named_and_the_next_uninstall_deletes_it(machine, monkeypatch):
+    from kaiusap import system
+    assert go(machine)[0] == 0
+    machine.output.clear()
+    left = machine.kaiusap_home.with_name(".removing-.kaiusap-a1b2c3")
+
+    def partly(path, *args, **kwargs):  # moved aside, and a held file keeps the rest
+        os.rename(path, left)
+        return left
+    real = system.delete_tree
+    monkeypatch.setattr(system, "delete_tree", partly)
+    code, text = go(machine, "--uninstall", answers=["y", "y"])
+    assert code == 0
+    assert ("Deleted ~/.kaiusap/, all but ~/.removing-.kaiusap-a1b2c3/: another program holds a file in "
+            "~/.removing-.kaiusap-a1b2c3 open: close the program that holds it, then run ./install.sh --uninstall "
+            "again") in text
+    monkeypatch.setattr(system, "delete_tree", real)
+    machine.output.clear()
+    code, text = go(machine, "--uninstall")
+    assert code == 0 and "Deleted ~/.removing-.kaiusap-a1b2c3/, what an earlier uninstall left of ~/.kaiusap/" in text
+    assert not left.exists() and not machine.kaiusap_home.exists()
+
+
+def test_inbox_tokens_a_session_still_holds_are_named_and_the_next_uninstall_deletes_them(machine, monkeypatch):
+    from kaiusap import system
+    assert go(machine)[0] == 0
+    put_tokens(machine.kaiusap_home, "today")
+    machine.output.clear()
+    real = system.delete
+
+    def held_token(path, *args, **kwargs):
+        if Path(path).name == "inbox-tokens":
+            raise system.InUse(path, 32)
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(system, "delete", held_token)
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0
+    assert ("Kept ~/.kaiusap/; its inbox tokens aren't deleted yet: another program holds "
+            "~/.kaiusap/sessions/claude/inbox-tokens open: close the program that holds it, then run "
+            "./install.sh --uninstall again") in text
+    assert (machine.kaiusap_home / "install.json").exists() and (machine.kaiusap_home / TOKENS[0]).exists()
+    monkeypatch.setattr(system, "delete", real)
+    machine.output.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])  # proceed; keep the store
+    assert code == 0, text
+    assert not any((machine.kaiusap_home / name).exists() for name in TOKENS)
+    assert not (machine.kaiusap_home / "install.json").exists()
+    assert list(machine.kaiusap_home.glob("install.uninstalled-*.json"))
+
+
+def test_every_uninstall_first_deletes_what_an_earlier_one_left_of_the_store_then_goes_on(machine):
+    """A reinstall since the earlier uninstall made a new store and record: the remainder still goes first."""
+    assert go(machine)[0] == 0
+    left = machine.kaiusap_home.with_name(".removing-.kaiusap-d4e5f6")
+    (left / "messages").mkdir(parents=True)
+    (left / "messages" / "old.json").write_text("{}")
+    machine.output.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "n"])
+    assert code == 0, text
+    assert "Deleted ~/.removing-.kaiusap-d4e5f6/, what an earlier uninstall left of ~/.kaiusap/" in text
+    assert not left.exists() and "Remove the Claude Code plugin and its marketplace" in text and "Uninstalled" in text
+    assert text.index("what an earlier uninstall left") < text.index("Remove the Claude Code plugin")
+
+
+def test_an_uninstall_with_an_unreadable_record_names_the_uninstall_to_run_again(machine):
+    assert go(machine)[0] == 0
+    (machine.kaiusap_home / "install.json").write_text("{not json")
+    machine.output.clear()
+    code, text = go(machine, "--uninstall")
+    assert code == 1
+    assert ("~/.kaiusap/install.json can't be read (JSONDecodeError). Move it aside, then run ./install.sh --uninstall "
+            "again. Nothing was changed.") in text
+
+
+REMIND = "Start Codex and choose Review hooks or Trust all"  # the closing's reminder, as kaiusap setup words its fix
+
+
+# ----- the reminder to approve kaiusap's hooks in Codex, and the restart steps ------------------------------------
+
+def test_the_approval_reminder_shows_when_setup_waits_or_the_run_changed_codexs_copy():
+    from types import SimpleNamespace
+    from installer.flow import approval_entry
+    from kaiusap.adapters.codex import APPROVAL_FIX
+    codex, none = SimpleNamespace(codex={"daemon": True}), SimpleNamespace(codex=None)
+    waiting = [{"item": "Codex hook approval", "done": False}]
+    done = [{"item": "Codex hook approval", "done": True}]
+    assert approval_entry(codex, False, waiting) == [REMIND] == [APPROVAL_FIX[0].upper() + APPROVAL_FIX[1:]]
+    assert approval_entry(codex, True, done) == [REMIND]  # Codex's copy changed: Codex asks again
+    assert approval_entry(codex, True, None) == [REMIND]  # a rollback: no setup run
+    assert approval_entry(codex, False, done) is None and approval_entry(codex, False, None) is None
+    assert approval_entry(none, True, waiting) is None  # no Codex: nothing to approve
+
+
+APPROVED = [{"item": "kaiusap on the PATH", "done": True}, {"item": "Claude plugin", "done": True},
+            {"item": "Codex plugin", "done": True}, {"item": "Codex hook approval", "done": True}]
+
+
+def test_a_marketplace_move_that_changes_codexs_copy_notes_it_and_reminds(machine, tmp_path):
+    """Codex's marketplace named another folder, and Codex's copy of the plugin differed from this checkout's: the
+    move carries the plan's note and the closing reminds, though setup finds an approval recorded."""
+    other, changed = tmp_path / "other-clone", tmp_path / "changed-plugin"
+    other.mkdir()
+    shutil.copytree(machine.repo / "plugins" / "codex", changed)
+    (changed / "added.txt").write_text("a file Codex hashes\n")
+    machine.install_codex_plugin(source=changed, marketplace=other)
+    machine.setup_items = APPROVED
+    code, text = go(machine)
+    assert code == 0, text
+    assert "Point Codex's kaiusap marketplace at this checkout" in plan_lines(text)
+    assert "→ Codex will ask you to approve kaiusap's hooks again" in text and REMIND in text
+
+
+def test_a_marketplace_move_with_codexs_copy_unchanged_neither_notes_nor_reminds(machine, tmp_path):
+    other = tmp_path / "other-clone"
+    other.mkdir()
+    machine.install_codex_plugin(marketplace=other)
+    machine.setup_items = APPROVED
+    code, text = go(machine)
+    assert code == 0, text
+    assert "Point Codex's kaiusap marketplace at this checkout" in plan_lines(text)
+    assert "approve kaiusap's hooks again" not in text and REMIND not in text
+
+
+def test_a_rollback_run_again_after_its_codex_refresh_still_reminds(tmp_path):
+    """The rollback's refresh carries the plan's note on macOS and Linux too. The first run stops after it; the
+    second has no refresh left to make, and its closing still reminds."""
+    machine = upgrade_machine(tmp_path)
+    assert go(machine)[0] == 0
+    machine.output.clear()
+    machine.fail[("codex", "app-server", "daemon", "restart")] = 1
+    code, text = go(machine, "--rollback")
+    assert code != 0 and "Refresh the Codex plugin to 0.2.0" in plan_lines(text)
+    assert "→ Codex will ask you to approve kaiusap's hooks again" in text and REMIND not in text
+    machine.fail.clear()
+    machine.output.clear()
+    code, text = go(machine, "--rollback")
+    assert code == 0, text
+    assert "Refresh the Codex plugin to 0.2.0" not in plan_lines(text) and REMIND in text
+
+
+def tree(folder, entries):
+    """`folder` holding `entries`: {relative path: text, or None for a folder}."""
+    for name, text in entries.items():
+        path = folder / name
+        if text is None:
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+    return folder
+
+
+def copy_differs(tmp_path, source):
+    from types import SimpleNamespace
+    from installer import plan
+    return plan.codex_cache_differs(SimpleNamespace(home=tmp_path / "home"), source)
+
+
+CACHE = "home/.codex/plugins/cache/kaiusap/kaiusap"
+
+
+def test_codexs_copy_counts_as_changed_when_a_file_cant_be_read(tmp_path, monkeypatch):
+    source = tree(tmp_path / "source", {"hooks.json": "{}"})
+    tree(tmp_path / CACHE / "0.1.0", {"hooks.json": "{}"})
+    assert copy_differs(tmp_path, source) is False
+    real = Path.read_bytes
+
+    def unreadable(path):
+        if "cache" in path.parts:
+            raise PermissionError(13, "denied", str(path))
+        return real(path)
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    assert copy_differs(tmp_path, source) is True
+
+
+def test_codexs_copy_counts_its_folders_as_codex_does(tmp_path):
+    """Codex hashes every entry's name, an empty folder's too, and leaves out __pycache__, .venv, *.pyc and
+    *.egg-info."""
+    source = tree(tmp_path / "source", {"hooks.json": "{}", "skills": None})
+    copy = tree(tmp_path / CACHE / "0.1.0", {"hooks.json": "{}", "skills": None})
+    assert copy_differs(tmp_path, source) is False
+    (copy / "empty").mkdir()
+    assert copy_differs(tmp_path, source) is True
+    (copy / "empty").rmdir()
+    tree(copy, {"__pycache__/x.pyc": "", ".venv": None, "x.pyc": "", "kaiusap.egg-info/PKG-INFO": ""})
+    assert copy_differs(tmp_path, source) is False
+
+
+def test_codexs_copy_is_the_one_codex_loads(tmp_path):
+    """Codex loads the copy named local when there is one, else the highest version; when that can't be told here,
+    a copy that differs counts."""
+    same, other = {"hooks.json": "{}"}, {"hooks.json": '{"changed": true}'}
+    source = tree(tmp_path / "source", same)
+    cache = tmp_path / CACHE
+    tree(cache / "0.10.0", same)
+    tree(cache / "0.9.0", other)
+    assert copy_differs(tmp_path, source) is False  # 0.10.0 is the highest
+    tree(cache / "0.11.0", other)
+    assert copy_differs(tmp_path, source) is True
+    tree(cache / "local", same)
+    assert copy_differs(tmp_path, source) is False  # local is loaded first
+    shutil.rmtree(cache)
+    tree(cache / "1.0.0", same)
+    tree(cache / "1.0.0-beta", other)
+    assert copy_differs(tmp_path, source) is True  # not all major.minor.patch: any copy that differs counts
+
+
+def test_the_verification_shows_a_skipped_part_as_the_check_did(machine):
+    """OpenCode and tmux aren't found, so the check skips them; setup's items for them are done because they were
+    skipped, and the verification shows them in the check's form, with setup's own detail."""
+    from installer.checks import Line
+    skipped = [{"item": "OpenCode", "done": True, "detail": "opencode isn't on the PATH; its items are skipped"},
+               {"item": "tmux server", "done": True, "detail": "not in tmux"},
+               {"item": "tmux pane titles", "done": True, "detail": "no default tmux server is running"}]
+    machine.setup_items = APPROVED + skipped
+    code, text = go(machine)
+    assert code == 0, text
+    checked, verified = text.split("Verifying: kaiusap setup")
+    assert Line("skip", "OpenCode", "not found, skipped").render()[0] in checked.splitlines()
+    assert Line("skip", "tmux", "not found, skipped").render()[0] in checked.splitlines()
+    lines = verified.splitlines()
+    assert [Line("skip", i["item"], i["detail"]).render()[0] in lines for i in skipped] == [True, True, True]
+    assert "  ✓ Codex plugin" in lines
+    assert not [line for line in lines if line.startswith(("  ✓ OpenCode", "  ✓ tmux"))]
+
+
+def test_each_command_restarts_the_daemon_with_the_one_step():
+    from installer import plan
+    step = plan.codex_daemon_step()
+    assert (step.id, step.title, step.done, step.runs, step.name) == (
+        "codex-daemon", "Restart the Codex daemon", "Codex daemon restarted", "codex app-server daemon restart",
+        "Codex daemon")
+    assert step.effects == plan.DAEMON_EFFECTS and step.effects is not plan.DAEMON_EFFECTS
+    assert plan.codex_daemon_step(plan.UNINSTALL_DAEMON_EFFECTS).effects == plan.UNINSTALL_DAEMON_EFFECTS
+    service = plan.opencode_service_step(continuing_world()[0])
+    assert (service.id, service.runs, service.effects) == ("opencode-service", "opencode2 service restart",
+                                                          plan.SERVICE_EFFECTS)
+
+
+# ----- what keeps running in a session left open, and how to bring sessions back -----------------------------------
+
+CONTINUING = "Continuing without closing them:"
+A_MINUTE = "a running turn has up to 60 seconds to finish first"
+
+
+def continuing_world(windows=False, opencode=2):
+    from types import SimpleNamespace
+    command = {1: "opencode", 2: "opencode2"}[opencode]
+    survey = SimpleNamespace(claude={"found": True}, codex={"daemon": True},
+                             opencode={"provider": opencode, "command": command},
+                             ctx=SimpleNamespace(windows=windows, home=Path("/home/u")))
+    return survey, {"claude": 1, "codex": 2, "opencode": 1}
+
+
+def test_each_open_kind_gets_the_line_for_the_command_that_runs():
+    from installer.flow import continuing_lines
+    from installer.plan import Plan, Step, codex_daemon_step
+    survey, found = continuing_world()
+    restart = Plan(steps=[codex_daemon_step()])
+    old, new = {"version": "0.2.0", "commit": OLD_COMMIT}, {"version": "0.3.0", "commit": COMMIT}
+    assert continuing_lines(survey, restart, found, "install") == [
+        CONTINUING, "  • Claude Code: kaiusap loads once you restart it or run /reload-plugins",
+        "  • Codex: reconnects by itself within a couple of minutes after the daemon restart, with kaiusap loaded; "
+        + A_MINUTE,
+        '  • OpenCode: the terminal shows "Reconnecting" and reattaches when the service restarts; kaiusap\'s terminal '
+        "part loads once you restart the terminal"]
+    assert continuing_lines(survey, restart, found, "upgrade", old, new) == [
+        CONTINUING, "  • Claude Code: hooks run 0.3.0 at once; kaiusap's tools stay on 0.2.0 until you restart it",
+        "  • Codex: reconnects by itself within a couple of minutes after the daemon restart, then runs 0.3.0; "
+        + A_MINUTE,
+        "  • OpenCode: the terminal reattaches when the service restarts, and the service runs 0.3.0; kaiusap's "
+        "terminal part stays on 0.2.0 until you restart the terminal"]
+    assert continuing_lines(survey, restart, found, "uninstall") == [
+        CONTINUING, "  • Claude Code: kaiusap's tools keep running until you restart it or run /reload-plugins; its "
+        "hooks say kaiusap isn't installed",
+        "  • Codex: reconnects by itself within a couple of minutes after the daemon restart, without kaiusap; "
+        + A_MINUTE,
+        "  • OpenCode: the terminal reattaches when the service restarts, without kaiusap; kaiusap's terminal part "
+        "keeps running until you restart the terminal"]
+    # no daemon restart (a start isn't one), and OpenCode 1.x
+    survey, found = continuing_world(opencode=1)
+    start = Plan(steps=[Step("codex-daemon", "Start the Codex daemon", "Codex daemon started", None)])
+    assert continuing_lines(survey, start, found, "install")[2:] == [
+        "  • Codex: kaiusap loads once you restart it", "  • OpenCode: kaiusap loads once you quit and reopen it"]
+    assert continuing_lines(survey, Plan(), found, "upgrade", old, new)[2:] == [
+        "  • Codex: hooks run 0.3.0 at once; kaiusap's tools stay on 0.2.0 until you restart it",
+        "  • OpenCode: hooks run 0.3.0 at once; kaiusap's tools and plugin stay on 0.2.0 until you quit and reopen it"]
+    assert continuing_lines(survey, Plan(), found, "uninstall")[2:] == [
+        "  • Codex: kaiusap's tools keep running until you restart it",
+        "  • OpenCode: kaiusap's tools and plugin keep running until you quit and reopen it"]
+
+
+def test_a_rollback_reads_as_an_upgrade_to_the_version_it_goes_back_to():
+    from installer.flow import continuing_lines
+    from installer.plan import Plan
+    survey, found = continuing_world()
+    now, back = {"version": "0.3.0", "commit": COMMIT}, {"version": "0.2.0", "commit": OLD_COMMIT}
+    assert continuing_lines(survey, Plan(), found, "rollback", now, back) == continuing_lines(
+        survey, Plan(), found, "upgrade", now, back)
+    assert continuing_lines(survey, Plan(), found, "rollback", now, back)[1] == (
+        "  • Claude Code: hooks run 0.2.0 at once; kaiusap's tools stay on 0.3.0 until you restart it")
+
+
+def test_two_builds_of_one_version_are_named_with_their_commits():
+    from installer.flow import continuing_lines
+    from installer.plan import Plan
+    survey, found = continuing_world()
+    old, new = {"version": "0.2.0", "commit": OLD_COMMIT}, {"version": "0.2.0", "commit": COMMIT, "dirty": True}
+    assert continuing_lines(survey, Plan(), found, "upgrade", old, new)[1] == (
+        "  • Claude Code: hooks run 0.2.0 (e26fa5c+dirty) at once; kaiusap's tools stay on 0.2.0 (b7c27e1) until you "
+        "restart it")
+
+
+def test_nothing_is_said_of_sessions_left_open_when_none_is_and_never_of_opencode_on_windows():
+    from installer.flow import continuing_lines
+    from installer.plan import Plan
+    survey, _ = continuing_world()
+    assert continuing_lines(survey, Plan(), {}, "install") == []
+    assert continuing_lines(survey, Plan(), {"claude": 0, "codex": 0, "opencode": 0}, "uninstall") == []
+    survey, found = continuing_world(windows=True)
+    lines = continuing_lines(survey, Plan(), found, "install")
+    assert len(lines) == 3 and not any("OpenCode" in line for line in lines)
+
+
+def test_the_closing_brings_sessions_back_with_each_commands_own_text():
+    from installer.flow import reopen_entries
+    from installer.plan import Plan, Step
+    survey, found = continuing_world()
+    old, new = {"version": "0.2.0", "commit": OLD_COMMIT}, {"version": "0.3.0", "commit": COMMIT}
+    assert reopen_entries(survey, Plan(), found, None, "install") == [[
+        "Bring open sessions back. kaiusap sessions prints the exact command for each.",
+        "Claude Code: restart it, or run /reload-plugins in it",
+        "Codex: open terminals reconnect by themselves; for any other thread,",
+        "       cd <its folder> && codex resume <thread id>",
+        "OpenCode: open terminals reconnect by themselves; to reopen one,",
+        "          cd <its folder> && opencode2 --session <id>"]]
+    assert reopen_entries(survey, Plan(), {"claude": 0, "codex": 0, "opencode": 0}, None, "install") == []
+    reopen = "Reopen your sessions. kaiusap sessions prints the exact command for each."
+    assert reopen_entries(survey, Plan(), found, {"codex": 2}, "upgrade", old, new) == [
+        [reopen, "Still running 0.2.0: 2 Codex terminals; restart each to load 0.3.0."]]
+    same = {"version": "0.2.0", "commit": COMMIT}
+    assert reopen_entries(survey, Plan(), found, {"claude": 1}, "upgrade", old, same)[0][1] == (
+        "Still running 0.2.0 (b7c27e1): 1 Claude Code session; restart each to load 0.2.0 (e26fa5c).")
+    assert reopen_entries(survey, Plan(), found, {}, "upgrade", old, new) == [[reopen]]
+    assert reopen_entries(survey, Plan(), found, None, "rollback") == [[reopen]]
+    removed = Plan(steps=[Step("undo-claude", "", "", None), Step("undo-opencode-link", "", "", None)])
+    assert reopen_entries(survey, removed, found, None, "uninstall") == [
+        ["Restart open Claude Code sessions, or run /reload-plugins in each."],
+        ["Restart OpenCode's service when it suits you (opencode2 service restart): it keeps kaiusap's plugin loaded "
+         "until then."]]
+    survey, found = continuing_world(opencode=1)
+    assert reopen_entries(survey, removed, found, None, "uninstall")[1] == [
+        "Quit and reopen open OpenCode sessions: each keeps kaiusap's plugin until it quits."]
+    assert reopen_entries(survey, Plan(), found, None, "uninstall") == []
+
+
+@no_bash
+def test_an_opencode_command_whose_path_has_a_space_stays_one_word_in_each_line_that_names_it(tmp_path):
+    """`--opencode-command` with a space in its path: the service step's command and the closing's lines name it so
+    that bash keeps it whole."""
+    from installer.flow import reopen_entries
+    from installer.plan import Plan, Step, opencode_service_step
+    survey, found = continuing_world()
+    program = tmp_path / "my tools" / "opencode2"
+    survey.opencode["command"], survey.ctx.home = str(program), tmp_path
+    runs = opencode_service_step(survey).runs
+    assert words(runs, tmp_path) == [str(program), "service", "restart"]
+    pasted = runs.removesuffix(" service restart")
+    removed = Plan(steps=[Step("undo-opencode-link", "", "", None)])
+    assert f"({pasted} service restart)" in reopen_entries(survey, removed, found, None, "uninstall")[0][0]
+    closing = reopen_entries(survey, Plan(), found, None, "install")[0]
+    assert closing[-1] == f"          cd <its folder> && {pasted} --session <id>"
+    survey, found = continuing_world(opencode=1)
+    survey.opencode["command"], survey.ctx.home = str(program.with_name("opencode")), tmp_path
+    line = reopen_entries(survey, Plan(), found, None, "install")[0][-1]
+    assert words(line.split("&& ")[1].removesuffix(" -s <id>"), tmp_path) == [str(program.with_name("opencode"))]
+
+
+def test_sessions_left_open_are_described_before_the_plan_and_brought_back_in_the_closing_only(tmp_path):
+    machine = upgrade_machine(tmp_path)
+    assert go(machine)[0] == 0
+    machine.output.clear()
+    machine.claude_sessions = [101]
+    code, text = go(machine, "--rollback", answers=["y", "continue"])
+    assert code == 0, text
+    assert text.count(CONTINUING) == 1 and text.index(CONTINUING) < text.index("Proceed? [y/N]")
+    assert "  • Claude Code: hooks run 0.2.0 at once; kaiusap's tools stay on 0.3.0 until you restart it" in text
+    assert text.index("Rolled back to 0.2.0") < text.index(
+        "Reopen your sessions. kaiusap sessions prints the exact command for each.")
+    machine.output.clear()
+    code, text = go(machine, "--uninstall", answers=["y", "continue", "n"])
+    assert code == 0, text
+    assert text.count(CONTINUING) == 1 and text.index(CONTINUING) < text.index("Proceed? [y/N]")
+    assert ("  • Claude Code: kaiusap's tools keep running until you restart it or run /reload-plugins; its hooks say "
+            "kaiusap isn't installed") in text
+    assert "Restart open Claude Code sessions, or run /reload-plugins in each." in text
+
+
+def test_an_upgrade_to_another_build_of_the_same_version_names_both_commits(tmp_path):
+    machine = Machine(tmp_path, version="0.2.0")
+    machine.commit = OLD_COMMIT
+    machine.versions = {OLD_COMMIT: "0.2.0", COMMIT: "0.2.0"}
+    assert go(machine)[0] == 0
+    machine.output.clear()
+    machine.commit = COMMIT
+    machine.claude_sessions = [101]
+    code, text = go(machine, "--plan")
+    assert code == 0, text
+    assert ("  • Claude Code: hooks run 0.2.0 (e26fa5c) at once; kaiusap's tools stay on 0.2.0 (b7c27e1) until you "
+            "restart it") in text

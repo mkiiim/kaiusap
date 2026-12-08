@@ -7,23 +7,18 @@ and reads of the config directory (`--opencode-config`'s, else the default one).
 import os
 from pathlib import Path
 import re
-import shlex
-import shutil
 import subprocess
 
+from .. import system
 from ..errors import Error
+
+MCP_ITEM = "kaiusap's MCP server in OpenCode's config"  # both OpenCode adapters' `setup` item
 
 VERSION_LIMIT = 3
 V2 = (2, 0, 0)
 NAMES = {1: "opencode", 2: "opencode2"}
 # Each provider's plugin, as (the folder under the config directory, the link's name, the package file it links to).
 PLUGINS = {1: ("plugin", "kaiusap.ts", "plugins/opencode/kaiusap.ts"), 2: ("plugins", "kaiusap", "plugins/opencode2")}
-SAFE = re.compile(r"[\w@%+=:,./~-]+")
-
-
-def parse_version(text):
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
-    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def config_dir(setup):
@@ -35,18 +30,10 @@ def config_dir(setup):
     return (Path(base) if base else setup.home / ".config") / "opencode"
 
 
-def shown(setup, path):
-    """A path for a detail or a command: under the home directory as `~/...`, else whole; quoted for the shell
-    when it needs it (then whole, since a quoted `~` isn't expanded)."""
-    home, text = str(setup.home), str(path)
-    display = "~" + text[len(home):] if text == home or text.startswith(home + os.sep) else text
-    return display if SAFE.fullmatch(display) else shlex.quote(text)
-
-
 def plugin_command(setup, provider):
     """The command that installs `provider`'s plugin (1 or 2) into the config directory checked."""
     folder, name, source = PLUGINS[provider]
-    directory = shown(setup, config_dir(setup) / folder).replace("{", "{{").replace("}", "}}")
+    directory = system.shell_path(config_dir(setup) / folder, setup.home).replace("{", "{{").replace("}", "}}")
     return setup.command(f"mkdir -p {directory} && ln -s {{repo}}/{source} {directory}/{name}")
 
 
@@ -63,14 +50,18 @@ def probe(setup):
         return setup.memo["opencode_version"]
     name = command(setup)
     found = {"version": None, "detail": f"{name} isn't on the PATH", "command": None}
-    if shutil.which(name, path=setup.environ.get("PATH", "")):
+    if system.which(name, setup.environ.get("PATH", "")):
         try:
             code, out = setup.run([name, "--version"], VERSION_LIMIT, setup.environ)
+            from ..setup import parse_version
             version = parse_version(out) if not code else None
             found = ({"version": version, "detail": ".".join(map(str, version)), "command": None} if version else
                      {"version": None, "detail": f"{name} --version printed no version", "command": "opencode upgrade"})
         except subprocess.TimeoutExpired:
             found = {"version": None, "detail": f"{name} --version didn't finish in {VERSION_LIMIT} s",
+                     "command": "opencode upgrade"}
+        except UnicodeDecodeError:
+            found = {"version": None, "detail": f"{name} --version printed text that isn't UTF-8",
                      "command": "opencode upgrade"}
         except (OSError, ValueError):
             pass

@@ -107,3 +107,10 @@ def test_every_mcp_result_carries_the_notice_after_a_reinstall(record, store, to
     assert any("restarting this session loads the installed one" in w for w in result["warnings"])
     assert "Warning: This session's kaiusap server runs" in text
     assert version() == f"{build.version()}+34c325b"  # the server keeps reporting what it runs
+
+
+def test_a_build_without_a_commit_a_version_or_at_all_is_still_named():
+    assert build.label(None) == build.label({}) == "unknown"
+    assert build.label({"version": None, "commit": None}) == "unknown (commit unknown)"
+    assert build.label({"version": "0.5.0", "commit": None}) == "0.5.0 (commit unknown)"
+    assert build.label({"commit": "73a37906331b", "dirty": True}) == "unknown (73a3790+dirty)"

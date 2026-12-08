@@ -4,11 +4,8 @@ It says nothing about what the adapter should do with them; the contract tests d
 """
 from datetime import datetime
 import json
-from pathlib import Path
-import socket
-import tempfile
-import threading
 
+from fake_inbox import FakeInbox
 from kaiusap.adapters.claude import ClaudeAdapter
 
 SESSION = "12345678-1234-1234-1234-123456789abc"
@@ -47,7 +44,8 @@ SCREENED = [("PreToolUse", hook_input("PreToolUse", agent_id=AGENT, tool_input={
                                       tool_input={"id": "x"}))]
 
 # The fake programs the hook processes find on PATH (the native part and the Python adapter).
-PROGRAMS = {"ps": f"printf %s '{STARTED} claude'", "claude": "printf '[]'", "codex": "exit 1", "tmux": "exit 1"}
+PROGRAMS = {"ps": f"sys.stdout.write({STARTED + ' claude'!r})", "claude": "sys.stdout.write('[]')",
+            "codex": "sys.exit(1)", "tmux": "sys.exit(1)"}
 
 # Inputs the native part and Python must record identically.
 _prompt = hook_input("UserPromptSubmit")
@@ -79,42 +77,12 @@ SETTLED = [("UserPromptSubmit", _prompt),
            ("UserPromptSubmit", {k: _prompt[k] for k in ("session_id", "transcript_path", "cwd", "prompt", "session_title")})]
 
 
-class Inbox:
-    """A fake inbox socket: any number of connections, one line each."""
-
-    def __init__(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="kai-")
-        self.path = str(Path(self.directory.name) / "inbox.sock")
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(self.path)
-        self.server.listen()
-        self.lines = []
-        self.thread = threading.Thread(target=self.receive, daemon=True)
-        self.thread.start()
-
-    def receive(self):
-        while True:
-            try:
-                connection, _ = self.server.accept()
-            except OSError:
-                return
-            with connection:
-                data = b""
-                while chunk := connection.recv(8192):
-                    data += chunk
-            self.lines.append(data)
-
-    def close(self):
-        self.server.close()
-        self.thread.join(2)
-        self.directory.cleanup()
-
-
 class World:
     """Claude's fakes for one test: `claude agents --json`, `ps`, tmux and the inbox socket, all in-process."""
     session, agent = SESSION, AGENT
 
     def __init__(self, store, tmp_path):
+        self.store = store
         self.rows = []  # the listing
         self.inbox = None
         self.environ = {}
@@ -136,8 +104,10 @@ class World:
         return {"CLAUDE_CODE_SESSION_ID": SESSION, "CLAUDE_PID": str(PID), "PWD": "/fixture"}
 
     def reachable(self, name=None):
-        """The session runs in process PID with an inbox socket, the listing names it `name`."""
-        self.inbox = Inbox()
+        """The session runs in process PID with an inbox (a Unix socket, or on Windows a named pipe taking the token
+        the session keeps), the listing names it `name`."""
+        self.inbox = FakeInbox()
+        self.inbox.admit(self.store, SESSION)
         self.environ.update(CLAUDE_PID=str(PID), CLAUDE_CODE_MESSAGING_SOCKET=self.inbox.path)
         self.rows[:] = [{"pid": PID, "sessionId": SESSION, "cwd": "/fixture", "kind": "interactive", "status": "idle",
                          **({"name": name} if name else {})}]

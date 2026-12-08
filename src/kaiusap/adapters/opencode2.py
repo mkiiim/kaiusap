@@ -15,7 +15,8 @@ import time
 from datetime import datetime, timezone
 
 from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tmux
-from .daemon import run_command
+from .. import system
+from ..system import run_command
 from .terminal import TerminalProcesses
 from .shell import bash_verbs
 from ..errors import Error
@@ -57,10 +58,7 @@ def message_id(message):
     from a hash of kaiusap's id. The service orders messages by sequence, not id, so the time is only the form."""
     created = message.get("created")
     try:
-        at = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
-        if at.tzinfo is None:
-            at = at.replace(tzinfo=timezone.utc)
-        ms = int(at.timestamp() * 1000)
+        ms = int(system.as_utc(datetime.fromisoformat(str(created))).timestamp() * 1000)
     except (TypeError, ValueError):
         ms = 0
     import hashlib
@@ -285,7 +283,7 @@ def iso(value):
     """An OpenCode 2 time (milliseconds since the epoch) as the store's UTC instant, or None."""
     if type(value) not in (int, float) or value <= 0:
         return None
-    return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return system.utc_text(datetime.fromtimestamp(value / 1000, timezone.utc), "milliseconds")
 
 
 class OpenCode2Adapter(TerminalProcesses):
@@ -335,13 +333,14 @@ class OpenCode2Adapter(TerminalProcesses):
     def setup_plugin(cls, setup, directory):
         """Done when `plugins/kaiusap/` holds the installed package's `plugins/opencode2` files (a link or a copy)."""
         from pathlib import Path
-        from ..setup import short
         name = "OpenCode 2 plugin"
         target = directory / "plugins" / "kaiusap"
         from .opencode_choice import plugin_command
         command = plugin_command(setup, 2)
         if not (target / "server.ts").is_file():
-            return setup.item(name, False, f"no kaiusap plugin directory in {short(directory / 'plugins')}", command, PLUGIN_NOTE)
+            return setup.item(name, False,
+                              f"no kaiusap plugin directory in {system.short(directory / 'plugins', setup.home)}",
+                              command, PLUGIN_NOTE)
         source = Path(setup.repo) / "plugins" / "opencode2"
         try:
             wanted = {f: (source / f).read_bytes() for f in PLUGIN_FILES}
@@ -352,29 +351,29 @@ class OpenCode2Adapter(TerminalProcesses):
         except OSError:
             found = None
         if found and (found == wanted or (wanted is None and b'"kaiusap", "hook", "opencode2"' in found["hook.ts"])):
-            return setup.item(name, True, f"kaiusap is loaded from {short(target)}", note=PLUGIN_NOTE)
-        return setup.item(name, False, f"{short(target)} isn't this kaiusap's OpenCode 2 plugin", command, PLUGIN_NOTE)
+            return setup.item(name, True, f"kaiusap is loaded from {system.short(target, setup.home)}",
+                              note=PLUGIN_NOTE)
+        return setup.item(name, False, f"{system.short(target, setup.home)} isn't this kaiusap's OpenCode 2 plugin",
+                          command, PLUGIN_NOTE)
 
     @staticmethod
     def setup_mcp(setup, directory):
         """Done when an OpenCode config file has kaiusap's server, local, running `kaiusap mcp opencode2`, not
         disabled: under `mcp.servers` (OpenCode 2's form) or `mcp` (1.x's, which OpenCode 2 also reads)."""
-        from ..setup import short
-        from .opencode_choice import strip_jsonc
-        name = "kaiusap's MCP server in OpenCode's config"
+        from .opencode_choice import MCP_ITEM as name, strip_jsonc
         found = []
         for file in ("opencode.json", "opencode.jsonc"):  # `core/src/config/discovery.ts:12`
             path = directory / file
             try:
-                text = path.read_text()
+                text = path.read_text(encoding="utf-8")
             except FileNotFoundError:
                 continue
             except OSError:
-                return setup.item(name, False, f"{short(path)} couldn't be read", MCP_ENTRY)
+                return setup.item(name, False, f"{system.short(path, setup.home)} couldn't be read", MCP_ENTRY)
             try:
                 config = json.loads(strip_jsonc(text))
             except ValueError:
-                return setup.item(name, False, f"{short(path)} couldn't be read", MCP_ENTRY)
+                return setup.item(name, False, f"{system.short(path, setup.home)} couldn't be read", MCP_ENTRY)
             found.append((path, config if isinstance(config, dict) else {}))
         for path, config in found:
             mcp = config.get("mcp") if isinstance(config.get("mcp"), dict) else {}
@@ -384,12 +383,15 @@ class OpenCode2Adapter(TerminalProcesses):
                 continue
             from .opencode_choice import runs_kaiusap_mcp  # by name or by full path
             if entry.get("type") != "local" or not runs_kaiusap_mcp(entry.get("command"), PROVIDER):
-                return setup.item(name, False, f"{where} in {short(path)} doesn't run kaiusap mcp opencode2", MCP_ENTRY)
+                return setup.item(name, False,
+                                  f"{where} in {system.short(path, setup.home)} doesn't run kaiusap mcp opencode2",
+                                  MCP_ENTRY)
             if entry.get("enabled") is False or entry.get("disabled") is True:
-                return setup.item(name, False, f"{where} is disabled in {short(path)}", MCP_ENTRY)
-            note = None if entry.get("codemode") is False else CODEMODE_NOTE.format(where=where, path=short(path))
-            return setup.item(name, True, f"{where} in {short(path)}", note=note)
-        where = short(found[0][0]) if found else short(directory / "opencode.json")
+                return setup.item(name, False, f"{where} is disabled in {system.short(path, setup.home)}", MCP_ENTRY)
+            note = None if entry.get("codemode") is False else CODEMODE_NOTE.format(where=where, path=system.short(path,
+                                                                                                                   setup.home))
+            return setup.item(name, True, f"{where} in {system.short(path, setup.home)}", note=note)
+        where = system.short(found[0][0] if found else directory / "opencode.json", setup.home)
         return setup.item(name, False, f"no mcp.servers.kaiusap in {where}; add under \"mcp\": {{\"servers\": ...}}", MCP_ENTRY)
 
     @staticmethod
