@@ -8,20 +8,32 @@ The shared items are here; each registered adapter gives its own (`setup_items`)
 import json
 import os
 from pathlib import Path
-import shutil
+import re
 import tomllib
 
+from . import system
+from .system import run_command
 from .adapters import ADAPTERS, adapter_class, display_name
-from .adapters.daemon import run_command
 from .model import load_settings
 
+# `setup` items whose names the installer reads
+LAUNCHED_ITEM, TMUX_ITEM, PANE_TITLES_ITEM = "kaiusap found by the plugins", "tmux server", "tmux pane titles"
+NO_TMUX_SERVER = "no default tmux server is running"  # the pane-titles item's detail, done, with no server
 PLUGIN_ID = "kaiusap@kaiusap"  # every provider's plugin and marketplace
 MARKETPLACE = "kaiusap"
 TMUX_WARNING = "kaiusap looks at the default tmux server only"
 TMUX_READ_LIMIT = 2  # seconds for the pane-titles item's one tmux read, as for kaiusap's other tmux calls
 SET_TITLE_FIX = "set -g allow-set-title on\ntmux source-file ~/.tmux.conf"
 INSTALL_TOOL = "uv tool install {repo}"
+UNKNOWN_REPO = "<repo>"  # the install source when the package doesn't record it, for the user to fill in
+INSTALL_WINDOWS = "./install.sh"  # it builds kaiusap and its launcher, ~/.local/bin/kaiusap.exe, which the plugins name
 LAUNCHER_MARK = b"kaiusap-plugin-launcher"  # in each plugin's bin/kaiusap, which skips any file holding it
+
+
+def parse_version(text):
+    """(major, minor, patch) from a program's `--version` output (`2.1.318 (Claude Code)`, `1.19.5`), or None."""
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def is_launcher(path):
@@ -56,13 +68,22 @@ def direct_url_source(text):
         return None
     if url.startswith("file://"):
         from urllib.parse import unquote, urlparse
-        return unquote(urlparse(url).path) or None
+        parts = urlparse(url)
+        path = unquote(parts.path)
+        if system.WINDOWS:
+            # Forward slashes, which every Windows shell takes: the path is printed in commands to paste.
+            host = unquote(parts.netloc)
+            if host and host.lower() != "localhost":
+                path = f"//{host}{path}"  # a network share
+            elif path[:1] == "/" and path[1:2].isascii() and path[1:2].isalpha() and path[2:4] in (":", ":/"):
+                path = path[1:]  # a drive
+        return path or None
     return url.removeprefix("git+")
 
 
 def read_json(path):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError):
         return None
 
@@ -73,13 +94,6 @@ def read_toml(path):
             return tomllib.load(stream)
     except (OSError, ValueError, UnicodeError):
         return None
-
-
-def short(path):
-    """A path with the home directory as `~`, for display."""
-    home = str(Path.home())
-    text = str(path)
-    return "~" + text[len(home):] if text == home or text.startswith(home + os.sep) else text
 
 
 def answers(socket_path):
@@ -107,11 +121,23 @@ class Setup:
         self.environ = os.environ if environ is None else environ
         self.run = run or run_command
         self.home = Path(home) if home else Path.home()
-        self.repo = repo if repo is not None else (repo_source() or "<repo>")
+        self.repo = repo if repo is not None else (repo_source() or UNKNOWN_REPO)
+
+    @property
+    def marketplace(self):
+        """The folder the plugins' marketplaces are registered at: on Windows the installer's plugins folder, which
+        names the installed program; elsewhere the install source."""
+        if system.WINDOWS:
+            return str(self.home / ".local" / "share" / "kaiusap" / "plugins")
+        return self.repo
 
     def command(self, *templates):
-        """Install commands, one per line, with `{repo}` the install source."""
-        return "\n".join(template.format(repo=self.repo) for template in templates)
+        """Install commands, one per line, with `{repo}` the install source and `{marketplace}` the marketplace's
+        folder, each as a pasted command needs it (system.shell_path); an unknown source stays a placeholder."""
+        def pasted(value):
+            return value if value == UNKNOWN_REPO else system.shell_path(value, self.home)
+        repo, marketplace = pasted(self.repo), pasted(self.marketplace)
+        return "\n".join(template.format(repo=repo, marketplace=marketplace) for template in templates)
 
     @staticmethod
     def item(name, done, detail=None, command=None, note=None):
@@ -136,7 +162,7 @@ class Setup:
         if os.sep in command:
             present = os.path.isfile(command) and os.access(command, os.X_OK)
         else:
-            present = shutil.which(command, path=self.environ.get("PATH", "")) is not None
+            present = system.which(command, self.environ.get("PATH", "")) is not None
         if present:
             return items
         place = min(entry[0] for entry in items)
@@ -146,13 +172,18 @@ class Setup:
 
     def path(self):
         """The program the plugins' launcher would run, by its rule:
-        KAIUSAP_BIN, then ~/.local/bin/kaiusap, then `kaiusap` on this shell's PATH, skipping a launcher."""
+        KAIUSAP_BIN, then ~/.local/bin/kaiusap, then `kaiusap` on this shell's PATH, skipping a launcher.
+        On Windows the plugins name ~/.local/bin/kaiusap.exe by its full path, and nothing else."""
         found = self.launched_program()
-        return self.item("kaiusap found by the plugins", bool(found), found or "not found", self.command(INSTALL_TOOL))
+        return self.item(LAUNCHED_ITEM, bool(found), found or "not found",
+                         self.command(INSTALL_WINDOWS if system.WINDOWS else INSTALL_TOOL))
 
     def launched_program(self):
         def executable(path):
             return os.path.isfile(path) and os.access(path, os.X_OK)
+        if system.WINDOWS:
+            local = str(self.home / ".local" / "bin" / "kaiusap.exe")
+            return local if os.path.isfile(local) else None
         explicit = self.environ.get("KAIUSAP_BIN") or ""
         if explicit and executable(explicit):
             return explicit
@@ -169,23 +200,25 @@ class Setup:
         """A warning when this shell's TMUX names a socket other than the default server's."""
         tmux = self.environ.get("TMUX") or ""
         if not tmux:
-            return self.item("tmux server", True, "not in tmux")
+            return self.item(TMUX_ITEM, True, "not in tmux")
         socket = Path(tmux.rsplit(",", 2)[0])
         if socket.name == "default" and socket.parent.name == f"tmux-{os.getuid()}":
-            return self.item("tmux server", True, "the default server")
-        return self.item("tmux server", False, f"this shell's TMUX names {socket}; {TMUX_WARNING}")
+            return self.item(TMUX_ITEM, True, "the default server")
+        return self.item(TMUX_ITEM, False, f"this shell's TMUX names {socket}; {TMUX_WARNING}")
 
     def pane_titles(self):
         """tmux's `allow-set-title` on the default server, when one is running: its only tmux call, one read.
         kaiusap reads pane titles and names windows from them; with the option off a program's
         title never reaches the pane."""
         import subprocess
-        name = "tmux pane titles"
+        name = PANE_TITLES_ITEM
+        if not hasattr(os, "getuid"):
+            return self.item(name, True, "Windows has no tmux")
         # The default server's socket: tmux-<uid>/default under TMUX_TMPDIR, else /tmp, as tmux finds it.
         socket = Path(self.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}" / "default"
         if not socket.exists() or not answers(socket):
             # A socket no server answers on is left from a server that ended.
-            return self.item(name, True, "no default tmux server is running")
+            return self.item(name, True, NO_TMUX_SERVER)
         command = ["tmux", "-L", "default", "show-options", "-gwv", "allow-set-title"]
         fix = "add the first line to ~/.tmux.conf, then run the second"
         try:

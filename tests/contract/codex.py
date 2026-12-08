@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 
-from fake_codex import FakeDaemon
+from fake_codex import FakeDaemon, fake_codex
 from kaiusap.adapters.codex import CodexAdapter
 
 SESSION = "12345678-1234-1234-1234-123456789abc"
@@ -34,8 +34,8 @@ SPAWNED = [("UserPromptSubmit", hook_input("UserPromptSubmit", agent_id=AGENT, a
 
 
 def tmux(panes, code=0):
-    """A fake `tmux` printing `panes` (the list-panes rows), exiting `code`."""
-    return b"#!/bin/sh\n/bin/cat <<'EOF'\n" + (panes.encode() if isinstance(panes, str) else panes) + b"EOF\nexit " + str(code).encode() + b"\n"
+    """A fake `tmux`'s Python body: it prints `panes` (the list-panes rows) and exits `code`."""
+    return f"sys.stdout.buffer.write({panes.encode() if isinstance(panes, str) else panes!r})\nsys.exit({code})"
 
 
 ONE_PANE = f"%7\talpha\t1\t444\t/dev/fake\t4321\t1793606400\tCodex {SESSION}\n"
@@ -49,7 +49,7 @@ MIXED = (f"%1\ta\t0\t11\t/dev/t1\t4321\t1793606400\tCodex {SESSION}\n"
          f"%8\tg\t1\t17\t/dev/t8\t4321\t1793606400\ttab\tin title {SESSION}\n")
 
 # The fake programs the hook processes find on PATH (the native part and the Python adapter).
-PROGRAMS = {"tmux": tmux(ONE_PANE), "ps": "exit 1", "claude": "printf '[]'", "codex": "exit 1"}
+PROGRAMS = {"tmux": tmux(ONE_PANE), "ps": "sys.exit(1)", "claude": "sys.stdout.write('[]')", "codex": "sys.exit(1)"}
 
 # Inputs the native part and Python must record identically, each with
 # the programs it changes.
@@ -88,13 +88,16 @@ ACTIVITY = "idle"  # the fake daemon's thread/read `status`, for `activity`
 
 class World:
     """Codex's fakes for one test: the daemon (fake_codex.FakeDaemon), `codex app-server daemon version`,
-    tmux and ps, all in-process."""
+    tmux and ps, all in-process; and on the adapter's PATH fake_codex's program, whose `app-server proxy` is how
+    Windows reaches the daemon."""
     session, agent = SESSION, AGENT
 
     def __init__(self, store, tmp_path):
         self.directory = tempfile.TemporaryDirectory(prefix="kai-")  # a short path for the daemon's Unix socket
         self.daemon = None
-        self.adapter = CodexAdapter(store, run=self.run, codex_home=tmp_path / "codex-home")
+        self.bin = tmp_path / "bin"
+        self.adapter = CodexAdapter(store, run=self.run, codex_home=tmp_path / "codex-home",
+                                    environ={**os.environ, "PATH": str(self.bin)})
 
     def run(self, args, limit, env):
         if args[0] == "codex":
@@ -110,6 +113,7 @@ class World:
     def reachable(self, name=None):
         """The thread is loaded in the default daemon, named `name`."""
         self.daemon = FakeDaemon(os.path.join(self.directory.name, "d.sock"), threads={SESSION: {"name": name}}, loaded=[SESSION])
+        fake_codex(self.bin, self.daemon.path)
 
     def close(self):
         if self.daemon:

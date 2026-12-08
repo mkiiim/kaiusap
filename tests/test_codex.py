@@ -9,19 +9,21 @@ import pytest
 
 import re
 
-from conftest import Told, clear_suggestion, tmux_name_suggestion
+from conftest import NATIVE, Told, clear_suggestion, tmux_name_suggestion
 
 from fake_codex import FakeDaemon, fake_codex
 from fake_tmux import FakeTmux
+from kaiusap import system
 from kaiusap.adapters import SPAWNED_AGENT_TEXT, Identity, Providers, UnavailableProvider
 from kaiusap.adapters.codex import CodexAdapter, classify_command, thread_in_title, thread_in_transcript
-from kaiusap.adapters.daemon import run_command
+from kaiusap.system import run_command
 from kaiusap.core import Core
 from kaiusap.errors import Error
 from kaiusap.following import follow
 from kaiusap.model import PERSONAS, MailView, handles, retirement_name
 from kaiusap.notice import notice, notice_id, paste_line
 from kaiusap.store import now
+from fake_program import fake_program  # noqa: E402
 
 T1 = "019a1b2c-1111-7000-8000-000000000001"
 T2 = "019a1b2c-2222-7000-8000-000000000002"
@@ -614,7 +616,10 @@ def test_status_read_on_a_dropped_connection_is_stored(store, providers, runner,
     a, _ = unpaned_pair(store, providers)
     daemon.read = "drop"
     result = send(a)
-    assert (result["outcome"], result["reason_code"]) == ("stored", "protocol_unrecognised")
+    # On Windows the connection runs through codex's proxy, which doesn't pass on the daemon closing it:
+    # the drop reads as the time running out.
+    expected = "timeout" if system.WINDOWS else "protocol_unrecognised"
+    assert (result["outcome"], result["reason_code"]) == ("stored", expected)
     assert daemon.turns == [] and result["paste_line"]
 
 
@@ -837,7 +842,7 @@ def test_iam_sets_name_and_release_retires(store, providers, runner, adapter, da
     offer(store, f"codex:{T2}", "alpha", f"codex:{T1}")  # T1 is loaded, so taking its name needs an offer
     b.run("iam", {"handle": "alpha", "confirmed": True})
     # <handle>~<yymmddhhmmss>, the local time, to the second, of the line that moved the handle.
-    left = datetime.fromisoformat(handles(store)["alpha"]["at"].replace("Z", "+00:00")).astimezone().strftime("%y%m%d%H%M%S")
+    left = datetime.fromisoformat(handles(store)["alpha"]["at"]).astimezone().strftime("%y%m%d%H%M%S")
     assert daemon.names[T1] == f"alpha~{left}" and daemon.names[T2] == "alpha"
     retired = [e for e in store.events() if e["event"] == "named" and e["kind"] == "retired"]
     assert retired[-1]["session_id"] == T1 and retired[-1]["name"] == f"alpha~{left}"
@@ -1570,11 +1575,8 @@ def test_cli_plain_shell_still_unpauses(store, providers, adapter):
 
 def mcp_face(store, tmp_path, monkeypatch):
     """The MCP server's per-call function, in process, against this test's store and fake executables."""
-    import stat
     from kaiusap import mcp
-    tmux = tmp_path / "bin" / "tmux"
-    tmux.write_text("#!/bin/sh\nexit 1\n")
-    tmux.chmod(tmux.stat().st_mode | stat.S_IEXEC)
+    fake_program(tmp_path / "bin", "tmux", "sys.exit(1)")
     monkeypatch.setenv("KAIUSAP_HOME", str(store.root))
 
     def call(tool, args, thread):
@@ -1841,11 +1843,10 @@ def test_the_move_runs_at_a_calls_begin_and_at_a_codex_start_and_never_under_the
 
 
 def test_the_move_waits_for_the_locks_and_otherwise_leaves_both_files(store):
-    import fcntl
     write_lines(store, OLD_MAP, [map_line("2026-01-01T00:00:01Z")])
     adapter = CodexAdapter(store, run=lambda *a: (1, ""))
     with open(store.root / OLD_MAP, "a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)  # an older build appending
+        system.lock(held.fileno())  # an older build appending
         started = time.monotonic()
         adapter.move_terminal_map(wait=.05)
         assert time.monotonic() - started < 1
@@ -1881,6 +1882,44 @@ def test_a_writer_waiting_for_the_new_maps_lock_appends_to_the_moved_file(store,
     assert [r["pane"] for r in rows] == ["4321@1793606400:%1", "late"]
 
 
+def test_a_failed_write_of_the_moved_map_leaves_the_old_file_for_the_next_call(store, monkeypatch):
+    old = [map_line("2026-01-01T00:00:01Z"), map_line("2026-01-01T00:00:02Z")]
+    write_lines(store, OLD_MAP, old)
+    adapter = CodexAdapter(store, run=lambda *a: (1, ""))
+    real = system.write_file
+
+    def fails(path, *args, **kwargs):  # the map's write only: the store's own markers are written as usual
+        if str(path).endswith("terminals.jsonl"):
+            raise OSError(5, "flush failed")
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(system, "write_file", fails)
+    adapter.move_terminal_map()
+    assert (store.root / OLD_MAP).read_bytes().splitlines() == old and len(list(adapter.terminal_rows())) == 2
+    monkeypatch.setattr(system, "write_file", real)
+    adapter.move_terminal_map()  # the next call moves them
+    assert not (store.root / OLD_MAP).stat().st_size and len(list(store.rows(NEW_MAP))) == 2
+
+
+def test_a_line_appended_just_before_the_move_takes_the_new_maps_lock_is_kept(store, monkeypatch):
+    from contextlib import contextmanager
+    write_lines(store, OLD_MAP, [map_line("2026-01-01T00:00:01Z")])
+    write_lines(store, NEW_MAP, [map_line("2026-01-01T00:00:02Z", thread=T2)])
+    adapter = CodexAdapter(store, run=lambda *a: (1, ""))
+    original = store.locked
+
+    @contextmanager
+    def locked(relative="lock", deadline=None):
+        if relative == NEW_MAP:  # a writer's append lands after the move read the file, before it holds the lock
+            with open(store.root / NEW_MAP, "ab") as late:
+                late.write(map_line("2026-01-01T00:00:03Z", thread=T2) + b"\n")
+        with original(relative, deadline) as fd:
+            yield fd
+
+    monkeypatch.setattr(store, "locked", locked)
+    adapter.move_terminal_map()
+    assert [r["at"][-3:-1] for r in store.rows(NEW_MAP)] == ["01", "02", "03"]
+
+
 # =====================================================================================================
 # Codex's behaviour checklist.
 #
@@ -1907,6 +1946,8 @@ class Terminal:
     all fakes on PATH, and the store under KAIUSAP_HOME."""
 
     def __init__(self, store, tmp_path, daemon, monkeypatch):
+        if system.WINDOWS:
+            pytest.skip("Windows has no tmux, and kaiusap reads its processes from Windows, not ps")
         self.store, self.daemon = store, daemon
         self.dir = tmp_path / "checklist"
         self.dir.mkdir()
@@ -1914,26 +1955,35 @@ class Terminal:
         self.panes.write_text("")
         bin_dir = tmp_path / "bin"  # the fake codex's directory, already on PATH
         for name, body in {
-            "tmux": f'printf "%s\\n" "$*" >> "{self.calls}"\n'
-                    f'if [ "$3" = list-panes ] && [ "$4" = -a ]; then\n'
-                    f'  [ -f "{self.dir}/tmux-fails" ] && exit 1\n'
-                    f'  [ -f "{self.dir}/tmux-slow" ] && /bin/sleep "$(/bin/cat "{self.dir}/tmux-slow")"\n'
-                    f'  /bin/cat "{self.panes}"\nfi\nexit 0',
-            "ps": f'if [ "$1" = -t ] && [ -f "{self.dir}/ps-$2.hangs" ]; then exec /bin/sleep 10; fi\n'
-                  f'if [ "$1" = -t ] && [ -f "{self.dir}/ps-$2" ]; then /bin/cat "{self.dir}/ps-$2"; fi\nexit 0',
-            "claude": "printf '[]'",
+            "tmux": f"""import os, time
+args = sys.argv[1:]
+open({str(self.calls)!r}, "a").write(" ".join(args) + "\\n")
+if args[2:4] == ["list-panes", "-a"]:
+    if os.path.exists({str(self.dir / "tmux-fails")!r}):
+        sys.exit(1)
+    if os.path.exists({str(self.dir / "tmux-slow")!r}):
+        time.sleep(float(open({str(self.dir / "tmux-slow")!r}).read()))
+    sys.stdout.write(open({str(self.panes)!r}).read())""",
+            "ps": f"""import os, time
+args = sys.argv[1:]
+if args[:1] == ["-t"] and len(args) > 1:
+    base = os.path.join({str(self.dir)!r}, "ps-" + args[1])
+    if os.path.exists(base + ".hangs"):
+        time.sleep(10)
+    elif os.path.exists(base):
+        sys.stdout.write(open(base).read())""",
+            "claude": "sys.stdout.write('[]')",
         }.items():
-            (bin_dir / name).write_text("#!/bin/sh\n" + body + "\n")
-            (bin_dir / name).chmod(0o700)
+            fake_program(bin_dir, name, body)
             # A program's first run after it is written is slow on macOS (it is checked), which alone would
-            # spend a constant hook's 50 ms.
+            # spend a constant hook's budget.
             _subprocess.run([str(bin_dir / name), "-V"], capture_output=True)
         self.calls.unlink(missing_ok=True)
         monkeypatch.setenv("KAIUSAP_HOME", str(store.root))
         # A store that already exists, as on any machine past its first hook: creating it takes most of a
-        # constant hook's 50 ms.
+        # constant hook's budget.
         (store.root / "sessions" / "codex").mkdir(parents=True, exist_ok=True)
-        self.native = _Path(_sys.executable).parent / "kaiusap"
+        self.native = NATIVE
         self.rows = {}
 
     # ----- the fakes ---------------------------------------------------------------------------------

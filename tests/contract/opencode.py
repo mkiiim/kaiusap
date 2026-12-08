@@ -59,7 +59,8 @@ SCREENED = [("tool.execute.before", child("tool.execute.before", args={"command"
             ("tool.execute.before", child("tool.execute.before", tool="kaiusap_reply", args={"id": "x"}))]
 
 # The fake programs the hook processes find on PATH (the Python adapter's `ps` and tmux reads).
-PROGRAMS = {"ps": f"printf %s '{STARTED}'", "tmux": "exit 1", "claude": "printf '[]'", "codex": "exit 1"}
+PROGRAMS = {"ps": f"sys.stdout.write({STARTED!r})", "tmux": "sys.exit(1)", "claude": "sys.stdout.write('[]')",
+            "codex": "sys.exit(1)"}
 
 # Inputs the native part and Python must record identically.
 _prompt = hook_input("chat.message")

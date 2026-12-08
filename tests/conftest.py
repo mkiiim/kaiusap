@@ -8,9 +8,13 @@ import re
 
 import pytest
 
+from kaiusap import system
 from kaiusap.adapters import Identity, UnavailableProvider
 from kaiusap.core import Core
 from kaiusap.store import Store
+
+# The native entry point the build puts beside the test environment's Python.
+NATIVE = Path(sys.executable).parent / ("kaiusap.exe" if system.WINDOWS else "kaiusap")
 
 
 @pytest.fixture(autouse=True)
@@ -21,25 +25,35 @@ def isolated_provider_environment(tmp_path, monkeypatch):
     binary_dir = tmp_path / "isolated-bin"
     binary_dir.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # the home folder on Windows
     monkeypatch.setenv("PATH", str(binary_dir))
     monkeypatch.setenv("KAIUSAP_HOME", str(home / ".kaiusap"))
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
     # tmux finds its default server's socket under TMUX_TMPDIR: never the user's real server.
     monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux-tmpdir"))
-    for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "TMUX", "TMUX_PANE"):
+    # The Claude inbox variables name the inbox of the session running the tests: never post to it.
+    for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID",
+                 "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "TMUX", "TMUX_PANE"):
         monkeypatch.delenv(name, raising=False)
     popen = subprocess.Popen
     repo = Path(__file__).resolve().parent.parent
     # The plugins' launchers are this repo's reviewed files; tests run them against fakes.
-    allowed = {Path(sys.executable).absolute(), Path(sys.executable).parent / "kaiusap",
+    allowed = {Path(sys.executable).absolute(), NATIVE,
                repo / "plugins/claude/bin/kaiusap", repo / "plugins/codex/bin/kaiusap"}
 
     def guarded_popen(args, *positional, **kwargs):
         assert not kwargs.get("shell"), "tests must not launch an unreviewed shell"
-        command = os.fspath(args[0])
+        if isinstance(args, str):  # a .cmd launcher's quoted line (system.cmd_line): the program is the .cmd it runs
+            found = re.match(r'"[^"]*cmd\.exe" /d /v:off /s /c ""([^"]+)"', args)
+            assert found, f"unexpected command line: {args}"
+            command = found.group(1)
+        else:
+            command = os.fspath(args[0])
         path = Path(command) if os.path.isabs(command) else Path(shutil.which(command, path=(kwargs.get("env") or os.environ).get("PATH", "")) or binary_dir / command)
-        fake = path.name in {"codex", "claude", "opencode", "opencode2", "tmux", "ps"} and path.is_relative_to(tmp_path) and path.is_file()
+        # A fake on Windows is a .cmd launcher (tests/fake_program.py writes them).
+        name = path.stem.lower() if path.suffix.lower() == ".cmd" else path.name
+        fake = name in {"codex", "claude", "opencode", "opencode2", "tmux", "ps"} and path.is_relative_to(tmp_path) and path.is_file()
         assert path in allowed or fake, f"unexpected external command: {command}"
         return popen(args, *positional, **kwargs)
 

@@ -4,25 +4,27 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
 
 import pytest
 
 from conftest import send
+from kaiusap import system
 from kaiusap.adapters import Identity, Providers
 from kaiusap.cli import local, main
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from kaiusap.core import SINCE_OVERLAP, Core, VERBS
 from kaiusap.model import MailView, preview_text
-from kaiusap.store import instant
+from skips import NO_TMUX, no_tzset  # noqa: E402
+from fake_program import fake_program  # noqa: E402
 
 
 def shifted(at, seconds):
     """`at` moved by `seconds`, in the store's form."""
-    return (instant(at) + timedelta(seconds=seconds)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    later = datetime.fromisoformat(at) + timedelta(seconds=seconds)
+    return later.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 KEYS = ["id", "at", "from", "from_session_key", "to", "to_session_key", "subject", "reply_needed",
         "in_reply_to", "chain_id", "depth", "state", "owed", "answerable_by",
@@ -77,7 +79,9 @@ def by_id(result):
 
 
 def snapshot(root):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} if root.exists() else None
+    if not root.exists():
+        return None
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
 # ----- states, owed and outcome ---------------------------------------------------
@@ -260,7 +264,8 @@ def test_a_record_stamped_before_the_last_as_of_still_shows(store):
     late = shifted(first["as_of"], -0.5)  # stamped before the poll's as_of, visible only after its read
     mid = message(store, "20261029T235959Z-latexx", late)
     rows = listing(store, "--since", first["as_of"])["messages"]
-    assert [row["id"] for row in rows] == [mid] and instant(rows[0]["changed_at"]) < instant(first["as_of"])
+    assert [row["id"] for row in rows] == [mid]
+    assert datetime.fromisoformat(rows[0]["changed_at"]) < datetime.fromisoformat(first["as_of"])
 
 
 @pytest.mark.parametrize("since,listed", [
@@ -274,6 +279,7 @@ def test_since_takes_any_iso_8601_time(store, since, listed):
     assert bool(listing(store, f"--since={since}")["messages"]) is listed
 
 
+@no_tzset
 def test_since_without_an_offset_is_local_time(store, monkeypatch):
     monkeypatch.setenv("TZ", "America/Toronto")
     import time
@@ -294,12 +300,12 @@ def test_as_of_passed_back_verbatim(pair, store):
     first = send(a)["message_id"]
     initial = listing(store)
     assert [row["id"] for row in initial["messages"]] == [first]
-    assert instant(initial["as_of"]) >= instant(initial["messages"][0]["changed_at"])
+    assert datetime.fromisoformat(initial["as_of"]) >= datetime.fromisoformat(initial["messages"][0]["changed_at"])
     assert [row["id"] for row in listing(store, "--since", initial["as_of"])["messages"]] == [first]  # the overlap
     b.run("read", {"id": first})
     after_read = by_id(listing(store, "--since", initial["as_of"]))
     assert (after_read[first]["state"], after_read[first]["owed"]) == ("read", True)
-    assert instant(after_read[first]["changed_at"]) > instant(initial["as_of"])
+    assert datetime.fromisoformat(after_read[first]["changed_at"]) > datetime.fromisoformat(initial["as_of"])
     previous = listing(store, "--since", initial["as_of"])["as_of"]
     reply = b.run("reply", {"id": first, "reply_needed": True, "fields": {"body": "Done", "expected_output": "OK"}})["message_id"]
     after_reply = listing(store, "--since", previous)
@@ -309,7 +315,7 @@ def test_as_of_passed_back_verbatim(pair, store):
     after_moot = listing(store, "--since", after_reply["as_of"])
     moot = by_id(after_moot)[reply]
     assert (moot["state"], moot["owed"]) == ("moot", False)
-    assert instant(moot["changed_at"]) > instant(after_reply["as_of"])
+    assert datetime.fromisoformat(moot["changed_at"]) > datetime.fromisoformat(after_reply["as_of"])
     # Once the overlap has passed, an unchanged store lists nothing.
     assert listing(store, "--since", shifted(after_moot["as_of"], 61))["messages"] == []
 
@@ -347,6 +353,7 @@ def test_text_output(store):
         f"{local('2026-10-31T10:00:00.000000Z')}  alpha → beta, answer expected: Rerun the backtest  unread, owed  [{fresh}]"]
 
 
+@no_tzset
 def test_text_output_in_local_time(store, monkeypatch):
     monkeypatch.setenv("TZ", "America/Toronto")
     import time
@@ -374,9 +381,8 @@ def tripwires(tmp_path):
     record = tmp_path / "ran"
     binary_dir = Path(os.environ["PATH"].split(os.pathsep)[0])
     for name in ("tmux", "ps", "claude", "codex"):
-        path = binary_dir / name
-        path.write_text(f"#!/bin/sh\necho {name} \"$@\" >> '{record}'\nexit 1\n")
-        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        fake_program(binary_dir, name,
+                     f"open({str(record)!r}, 'a').write(' '.join([{name!r}, *sys.argv[1:]]) + '\\n')\nsys.exit(1)")
     return record
 
 
@@ -385,12 +391,16 @@ ENVIRONMENTS = [
     {"CODEX_THREAD_ID": "t1", "CODEX_SESSION_ID": "t1"},
     {"CLAUDE_CODE_SESSION_ID": "s1", "CLAUDE_PID": "1"},
     {"CODEX_THREAD_ID": "t1", "CLAUDE_CODE_SESSION_ID": "s1"},
-    {"TMUX": f"/private/tmp/tmux-{os.getuid()}/default,1,0", "TMUX_PANE": "%1"},
+    {"TMUX": "/private/tmp/tmux-{uid}/default,1,0", "TMUX_PANE": "%1"},  # {uid}: this user's, filled in the test
 ]
 
 
 @pytest.mark.parametrize("environ", ENVIRONMENTS, ids=["plain", "codex", "claude", "both", "tmux"])
 def test_writes_nothing_and_calls_nothing_from_any_shell(pair, store, tripwires, environ):
+    if "TMUX" in environ:
+        if system.WINDOWS:
+            pytest.skip(NO_TMUX)
+        environ = {**environ, "TMUX": environ["TMUX"].format(uid=os.getuid())}
     a, b = pair
     mid = send(a)["message_id"]
     b.run("read", {"id": mid})
@@ -428,7 +438,9 @@ def test_through_the_core_runs_no_catch_up(store):
 
 def test_as_a_subprocess_from_a_plain_shell(tmp_path):
     root = tmp_path / "never-created"
-    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "PYTHONPATH": "src", "KAIUSAP_HOME": str(root)}
+    # a plain shell's: on Windows also USERPROFILE (the home) and SYSTEMROOT, which Python needs to start there
+    env = {**{k: os.environ[k] for k in ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT") if k in os.environ},
+           "PYTHONPATH": "src", "KAIUSAP_HOME": str(root)}
     result = subprocess.run([sys.executable, "-m", "kaiusap", "messages", "--json"], capture_output=True, text=True, env=env,
                             cwd=Path(__file__).resolve().parents[1])
     assert result.returncode == 0 and result.stderr == ""

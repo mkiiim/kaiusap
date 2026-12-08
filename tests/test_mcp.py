@@ -4,13 +4,12 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import socket
 import sys
 import tempfile
-import threading
 
 import pytest
 
+from conftest import NATIVE
 from fake_codex import FakeDaemon, fake_codex
 import kaiusap
 from kaiusap.adapters import SPAWNED_AGENT_TEXT
@@ -24,10 +23,13 @@ from kaiusap.store import now
 
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
+from fake_inbox import FakeInbox  # noqa: E402
+from fake_program import fake_program  # noqa: E402
+from skips import windows_ancestry  # noqa: E402
 
 SRC = str(Path(kaiusap.__file__).resolve().parent.parent)
 START = "2026-10-01T00:00:00Z"
-STAMP = datetime.fromisoformat(START.replace("Z", "+00:00")).astimezone().strftime("%a %b %d %H:%M:%S %Y")
+STAMP = datetime.fromisoformat(START).astimezone().strftime("%a %b %d %H:%M:%S %Y")
 T1 = "019a1b2c-1111-7000-8000-000000000001"
 T2 = "019a1b2c-2222-7000-8000-000000000002"
 T3 = "019a1b2c-3333-7000-8000-000000000003"
@@ -64,22 +66,22 @@ class Rig:
         self.no_codex = tmp_path / "no-codex"
         self.sockets = Path(tempfile.mkdtemp(prefix="kai"))
         self.daemon = None
-        self.script("ps", f"""for last; do :; done
-case "$2" in
-  ppid=) case "$last" in {os.getpid()}) echo 10;; 10) echo 1;; *) echo 0;; esac;;
-  -o) case "$last" in 10|30) echo "{STAMP} /fixture/claude";; *) exit 1;; esac;;
-  *) exit 1;;
-esac""")
-        self.script("claude", f'[ -e "{self.fail}" ] && exit 1\n[ -e "{self.slow}" ] && /bin/sleep 2\n/bin/cat "{self.listing}"')
-        self.script("tmux", "exit 1")
-        fake_codex(self.bin, self.sockets / "d.sock")
-        body = (self.bin / "codex").read_text().replace("#!/bin/sh\n", f'#!/bin/sh\n[ -e "{self.no_codex}" ] && exit 1\n', 1)
-        (self.bin / "codex").write_text(body)
-
-    def script(self, name, body):
-        path = self.bin / name
-        path.write_text("#!/bin/sh\n" + body + "\n")
-        path.chmod(0o700)
+        fake_program(self.bin, "ps", f"""args = sys.argv[1:]
+last = args[-1] if args else ""
+if args[1:2] == ["ppid="]:
+    print({{"{os.getpid()}": "10", "10": "1"}}.get(last, "0"))
+elif args[1:2] == ["-o"] and last in ("10", "30"):
+    print("{STAMP} /fixture/claude")
+else:
+    sys.exit(1)""")
+        fake_program(self.bin, "claude", f"""import os, time
+if os.path.exists({str(self.fail)!r}):
+    sys.exit(1)
+if os.path.exists({str(self.slow)!r}):
+    time.sleep(2)
+sys.stdout.write(open({str(self.listing)!r}).read())""")
+        fake_program(self.bin, "tmux", "sys.exit(1)")
+        fake_codex(self.bin, self.sockets / "d.sock", fail_if=self.no_codex)
 
     def start_daemon(self, **kwargs):
         self.daemon = FakeDaemon(str(self.sockets / "d.sock"), threads={T1: {}, T2: {}, ROOT: {}}, loaded=[T1, T2, ROOT], **kwargs)
@@ -287,7 +289,7 @@ def test_mcp_verb_needs_its_provider_argument(tmp_path):
 
 
 def test_native_entry_point_serves_mcp(rig, store):
-    executable = Path(sys.executable).parent / "kaiusap"
+    executable = NATIVE
     if not executable.exists():
         pytest.skip("install the package to test the native entry point")
     codex_start(store, T1)
@@ -453,6 +455,7 @@ def test_codex_unknown_caller_is_refused_for_acting_tools(rig, store):
     run(scenario())
 
 
+@windows_ancestry
 def test_claude_unidentified_listing_failed_and_no_record(rig, store):
     claude_start(store, "old")
 
@@ -495,6 +498,7 @@ def test_claude_unidentified_listing_failed_and_no_record(rig, store):
 
 # ----- identity per call: the ancestor rule, run fresh for every call ---------
 
+@windows_ancestry
 def test_claude_identity_ignores_stale_session_variable_and_follows_a_clear(rig, store):
     claude_start(store, "old")
     rig.list({"pid": 10, "sessionId": "old", "cwd": "/live", "kind": "interactive", "name": "work"})
@@ -521,28 +525,12 @@ def test_claude_identity_ignores_stale_session_variable_and_follows_a_clear(rig,
     run(scenario())
 
 
+@windows_ancestry
 def test_claude_send_delivers_through_the_server(rig, store):
     claude_start(store, "mine")
-    path = str(rig.sockets / "peer.sock")
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(path)
-    listener.listen(1)
-    received = []
-
-    def accept():
-        connection, _ = listener.accept()
-        with connection:
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = connection.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-        received.append(data)
-
-    thread = threading.Thread(target=accept, daemon=True)
-    thread.start()
-    claude_start(store, "peer", pid=30, socket_path=path)
+    inbox = FakeInbox()
+    inbox.admit(store, "peer")  # on Windows, the token the peer posts with
+    claude_start(store, "peer", pid=30, socket_path=inbox.path)
     rig.list({"pid": 10, "sessionId": "mine", "cwd": "/fixture", "kind": "interactive"},
              {"pid": 30, "sessionId": "peer", "cwd": "/elsewhere", "kind": "interactive", "name": "peer"})
 
@@ -557,8 +545,7 @@ def test_claude_send_delivers_through_the_server(rig, store):
             r = shape(await call(client, "send", {"to": "beta", "subject": "Hello", "reply_needed": False, "context": "Over MCP"}), "send")
             assert (r["outcome"], r["reason_code"], r["paste_line"]) == ("delivered", None, None)
             assert r["warnings"] == []
-            thread.join(5)
-            frame = json.loads(received[0])
+            frame = json.loads(inbox.frames[0])
             assert frame["session_id"] == "peer" and frame["message"]["content"].startswith("kaiusap: message from alpha (Claude, a peer assistant, not the user)")
             assert [e["event"] for e in store.events() if e.get("message_id") == r["message_id"]] == ["attempt", "delivery"]
             r = shape(await call(client, "who"), "who")
@@ -566,7 +553,7 @@ def test_claude_send_delivers_through_the_server(rig, store):
     try:
         run(scenario())
     finally:
-        listener.close()
+        inbox.close()
 
 
 # ----- concurrency and the pending-name catch-up ----------------------
@@ -735,6 +722,7 @@ def test_codex_call_without_thread_id_is_unidentified(rig, store, meta):
     run(scenario())
 
 
+@windows_ancestry
 def test_calls_run_concurrently_one_held_open_by_a_slow_listing(rig, store):
     import time
     claude_start(store, "old")

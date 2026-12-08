@@ -118,7 +118,7 @@ def test_a_hook_logs_the_refusal_and_exits_quietly(store, monkeypatch, capsys):
     sid = "019a0000-0000-7000-8000-000000000000"
     data = dict(session_id=sid, turn_id="t", transcript_path=f"/fixture/rollout-{sid}.jsonl", cwd="/fixture",
                 hook_event_name="UserPromptSubmit", model="m", permission_mode="default", prompt="Hello")
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(data)))
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(data).encode())))
     assert kaiusap.hooks.main(["codex", "UserPromptSubmit"]) == 0
     assert capsys.readouterr().out == ""
     log = (store.root / "hook-errors.log").read_text()

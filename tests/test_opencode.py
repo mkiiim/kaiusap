@@ -18,6 +18,10 @@ from kaiusap.mcp import call
 from kaiusap.model import handles
 from kaiusap.notice import SESSION_LINE, notice
 from kaiusap.store import Store
+from skips import no_opencode  # noqa: E402
+from fake_program import fake_program  # noqa: E402
+
+pytestmark = no_opencode
 
 ROOT = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 NEXT = "ses_bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -91,20 +95,17 @@ class Machine:
         self.write_ps()
 
     def write_ps(self):
-        cases = "".join(f'  {pid}) echo "{started}" ;;\n' for pid, started in self.alive.items())
-        script = f'''#!/bin/sh
-last=""; for a in "$@"; do last="$a"; done
-case "$*" in
-  "-A -o pid=,ppid=") echo "{self.pid} 1"; echo "1 0"; exit 0 ;;
-  *ppid=*) echo 1; exit 0 ;;
-esac
-case "$last" in
-{cases}  *) exit 1 ;;
-esac
-'''
-        path = self.bin / "ps"
-        path.write_text(script)
-        path.chmod(0o755)
+        alive = {str(pid): started for pid, started in self.alive.items()}
+        fake_program(self.bin, "ps", f'''args = sys.argv[1:]
+if args == ["-A", "-o", "pid=,ppid="]:
+    print("{self.pid} 1")
+    print("1 0")
+elif "ppid=" in " ".join(args):
+    print(1)
+elif args and args[-1] in {alive!r}:
+    print({alive!r}[args[-1]])
+else:
+    sys.exit(1)''')
 
     def serve(self, touched, title=None):
         self.plugin = Plugin(self.socket, touched, title)

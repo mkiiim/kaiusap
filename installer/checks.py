@@ -10,6 +10,9 @@ import re
 import subprocess
 import tomllib
 
+from kaiusap import system
+
+from . import record as records
 from .context import Stop
 
 MIN_PYTHON = (3, 12)
@@ -18,6 +21,7 @@ UV_FIX = "install uv: curl -LsSf https://astral.sh/uv/install.sh | sh, then open
 RUSTC_FIX = "install Rust from https://rustup.rs, then open a new terminal"
 RUSTUP_FIX = "rustup default stable (or install Rust from https://rustup.rs), then open a new terminal"
 VERSION_LIMIT = 10
+RUST_NEEDED = "kaiusap's hook program is built with Rust."  # why rustc is needed
 GIT_LIMIT = 10
 # The paths the package is built from, as setup.py's build record reads them for `version`.
 BUILT_FROM = ("src", "native", "scripts", "setup.py", "pyproject.toml", "MANIFEST.in")
@@ -47,7 +51,7 @@ def make_setup(ctx, options=None, repo=None):
     """kaiusap's own `setup` context, over the installer's runner, environment and home (read-only)."""
     from kaiusap.setup import Setup
     from kaiusap.store import Store
-    return Setup(Store(ctx.kaiusap_home), ctx.environ, run=ctx.setup_runner, home=ctx.home,
+    return Setup(Store(ctx.kaiusap_home), ctx.environ, run=ctx.run, home=ctx.home,
                  repo=str(repo or ctx.repo), options={k: v for k, v in (options or {}).items() if v is not None})
 
 
@@ -61,7 +65,7 @@ def checkout_build(ctx, repo=None):
     except (OSError, KeyError, ValueError):
         version = "unknown"
     commit = dirty = date = None
-    if ctx.which("git") and (repo / ".git").exists():
+    if system.which("git", ctx.environ.get("PATH", ""), ctx.windows) and (repo / ".git").exists():
         try:
             code, out = ctx.run(["git", "-C", repo, "rev-parse", "HEAD"], GIT_LIMIT)
             commit = out.strip() if code == 0 and out.strip() else None
@@ -88,9 +92,8 @@ def installed_build(ctx):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("version"), str):
-        return {"version": "unknown", "commit": None, "commit_date": None, "dirty": None}
-    return {"version": data["version"], "commit": data.get("commit"), "commit_date": data.get("commit_date"),
-            "dirty": data.get("dirty")}
+        return records.build({"version": "unknown"})
+    return records.build(data)
 
 
 def same_build(a, b):
@@ -105,22 +108,6 @@ def same_build(a, b):
     elif ca or cb:
         return False
     return bool(a.get("dirty")) == bool(b.get("dirty"))
-
-
-def label(build):
-    """`0.2.0 (b7c27e1, committed 2026-11-16 15:22)`, as the installer names a build: the commit's time in local
-    time, left out when the build doesn't carry it (a record written before it was kept)."""
-    from datetime import datetime
-    if not build:
-        return "unknown"
-    commit = build.get("commit")
-    if not commit:
-        return build.get("version") or "unknown"
-    try:
-        when = ", committed " + datetime.fromisoformat(build["commit_date"]).astimezone().strftime("%Y-%m-%d %H:%M")
-    except (KeyError, TypeError, ValueError):
-        when = ""
-    return f"{build.get('version')} ({commit[:7]}{'+dirty' if build.get('dirty') else ''}{when})"
 
 
 def storeformat():
@@ -156,6 +143,7 @@ class Survey:
         self.ctx, self.opts = ctx, opts
         self.lines = []
         self.problems = 0
+        self.skipped = set()  # the parts skipped: claude, codex, opencode, tmux
         self.claude = self.codex = self.opencode = None
         self.tmux = None  # the pane-titles item when it isn't done
         self.checkout = checkout_build(ctx)
@@ -170,6 +158,10 @@ class Survey:
         self.check_tmux()
         if requirements:
             self.check_store()
+
+    def skip(self, part, label, detail):
+        self.skipped.add(part)
+        self.add(Line("skip", label, detail))
 
     def add(self, line):
         self.lines.append(line)
@@ -189,18 +181,18 @@ class Survey:
             self.add(Line("ok", f"Python {version}", "needs 3.12 or later"))
         else:
             self.add(Line("bad", f"Python {version}", "needs 3.12 or later", fix=PYTHON_FIX))
-        if ctx.which("uv"):
+        if system.which("uv", ctx.environ.get("PATH", ""), ctx.windows):
             self.add(Line("ok", "uv", "installs kaiusap"))
         else:
             self.add(Line("bad", "uv", "not found", ["uv installs kaiusap."], UV_FIX))
-        if not ctx.which("rustc"):
-            self.add(Line("bad", "rustc", "not found", ["kaiusap's hook program is built with Rust."], RUSTC_FIX))
+        if not system.which("rustc", ctx.environ.get("PATH", ""), ctx.windows):
+            self.add(Line("bad", "rustc", "not found", [RUST_NEEDED], RUSTC_FIX))
         elif self.rustc_runs():
             self.add(Line("ok", "rustc", "builds kaiusap's hook program"))
         else:
             # Found but unusable, e.g. rustup with no default toolchain: the build would fail at the first change.
             self.add(Line("bad", "rustc", "found, but rustc --version fails",
-                          ["kaiusap's hook program is built with Rust."], RUSTUP_FIX))
+                          [RUST_NEEDED], RUSTUP_FIX))
 
     def rustc_runs(self):
         try:
@@ -212,8 +204,8 @@ class Survey:
     # ----- providers, by their command on the PATH --------------------------------------------------------
 
     def check_claude(self):
-        if not self.ctx.which("claude"):
-            self.add(Line("skip", "Claude Code", "not found, skipped"))
+        if not system.which("claude", self.ctx.environ.get("PATH", ""), self.ctx.windows):
+            self.skip("claude", "Claude Code", "not found, skipped")
             return
         from kaiusap.adapters.claude import ClaudeAdapter
         setup = make_setup(self.ctx)
@@ -227,12 +219,12 @@ class Survey:
             self.add(Line("bad", name, "needs 2.1.224 or later" if found else item["detail"], fix=item["command"]))
 
     def check_codex(self):
-        if not self.ctx.which("codex"):
-            self.add(Line("skip", "Codex", "not found, skipped"))
+        if not system.which("codex", self.ctx.environ.get("PATH", ""), self.ctx.windows):
+            self.skip("codex", "Codex", "not found, skipped")
             return
         from kaiusap.adapters.daemon import DaemonError, Deadline, find_daemon
         try:
-            socket, version = find_daemon(self.ctx.setup_runner, Deadline(), self.ctx.environ)
+            socket, version = find_daemon(self.ctx.run, Deadline(), self.ctx.environ)
             daemon = {"socket": socket, "version": version}
         except DaemonError:
             daemon = None
@@ -247,16 +239,23 @@ class Survey:
         1 or 2 plugin, unless `--opencode` chooses."""
         from kaiusap.adapters import opencode_choice
         opts, ctx = self.opts, self.ctx
+        if ctx.windows:
+            if opts.opencode or opts.opencode_command or opts.opencode_config:
+                self.add(Line("bad", "OpenCode", "isn't supported on Windows yet",
+                              fix="leave out --opencode, --opencode-command and --opencode-config on Windows"))
+            else:
+                self.skip("opencode", "OpenCode", "not supported on Windows yet, skipped")
+            return
         command = opts.opencode_command or "opencode"
         flags = {"opencode_command": opts.opencode_command, "opencode_config": opts.opencode_config}
         probe_setup = make_setup(ctx, flags)
         asked = bool(opts.opencode or opts.opencode_command or opts.opencode_config)
-        if not ctx.which(opencode_choice.command(probe_setup)):
+        if not system.which(opencode_choice.command(probe_setup), ctx.environ.get("PATH", ""), ctx.windows):
             if asked:
                 self.add(Line("bad", "OpenCode", f"{command} isn't on the PATH",
                               fix=f"install OpenCode, or name its command with --opencode-command"))
             else:
-                self.add(Line("skip", "OpenCode", "not found, skipped"))
+                self.skip("opencode", "OpenCode", "not found, skipped")
             return
         found = opencode_choice.probe(probe_setup)
         version = found["version"]
@@ -276,18 +275,20 @@ class Survey:
                          "dir": directory, "setup": setup, "adapter": adapter, "given_command": opts.opencode_command}
         if item["done"]:
             self.add(Line("ok", f"OpenCode {text}",
-                          f"kaiusap's OpenCode {provider} plugin; config in {ctx.short(directory)}"))
+                          f"kaiusap's OpenCode {provider} plugin; config in "
+                          f"{system.short(directory, ctx.home, ctx.windows)}"))
         else:
             self.add(Line("bad", f"OpenCode {text}", item["detail"], fix=item["command"]))
 
     def check_tmux(self):
         """tmux and `allow-set-title`: printed for the user when off, never edited."""
-        if not self.ctx.which("tmux"):
-            self.add(Line("skip", "tmux", "not found, skipped"))
+        if not system.which("tmux", self.ctx.environ.get("PATH", ""), self.ctx.windows):
+            self.skip("tmux", "tmux", "not found, skipped")
             return
+        from kaiusap.setup import NO_TMUX_SERVER
         item = make_setup(self.ctx).pane_titles()
         if item["done"]:
-            running = "no default tmux server" not in (item["detail"] or "")
+            running = item["detail"] != NO_TMUX_SERVER
             self.add(Line("ok", "tmux, pane titles on" if running else "tmux, no default server running"))
         else:
             self.tmux = item
@@ -297,7 +298,9 @@ class Survey:
         try:
             self.store = store_format(self.ctx)
         except (OSError, ValueError) as exc:
-            self.add(Line("bad", "kaiusap's store", f"{self.ctx.short(self.ctx.kaiusap_home)} can't be read ({exc})"))
+            self.add(Line("bad", "kaiusap's store",
+                          f"{system.short(self.ctx.kaiusap_home, self.ctx.home, self.ctx.windows)} can't be read "
+                          f"({exc})"))
             return
         if self.store and self.store[0] > self.store[1]:
             on_disk, current, by = self.store
@@ -309,4 +312,4 @@ class Survey:
 def stop_without_provider(survey):
     if not survey.providers:
         raise Stop("No provider found: none of claude, codex or opencode is on the PATH. Install one, then run "
-                   "./install.sh again. Nothing was changed.")
+                   f"{survey.ctx.again} again. Nothing was changed.")

@@ -1,20 +1,20 @@
 """Step-3 fixtures: no live provider, process, tmux, transcript or inbox access."""
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
-import socket
+import signal
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 
 import pytest
 
-from conftest import clear_suggestion, tmux_name_suggestion
+from conftest import NATIVE, clear_suggestion, tmux_name_suggestion
 
 from fake_tmux import FakeTmux
+from kaiusap import system
 from kaiusap.adapters import Identity, Providers
 from kaiusap.adapters.claude import (ClaudeAdapter, COPY, LISTING_ERROR, NO_RECORD,
                                     REASONS, bash_verbs, teammate)
@@ -24,7 +24,10 @@ from kaiusap.errors import Error
 from kaiusap.following import follow, alive
 from kaiusap.model import binding_history, handles, retirement_name
 from kaiusap.notice import notice
-from kaiusap.store import instant, now
+from kaiusap.store import now
+from fake_inbox import FakeInbox  # noqa: E402
+from skips import no_tmux, unix_inbox  # noqa: E402
+from fake_program import fake_program  # noqa: E402
 
 START = '2026-10-01T00:00:00Z'
 STAMP = datetime.fromisoformat(START.replace('Z', '+00:00')).astimezone().strftime('%a %b %d %H:%M:%S %Y')
@@ -356,59 +359,60 @@ def test_listing_failure_never_uses_teammate(rig, store):
 
 @pytest.mark.parametrize('mode', ['ok', 'fail', 'bad', 'timeout'])
 def test_real_runner_with_fake_claude(tmp_path, monkeypatch, store, mode):
-    executable = tmp_path / 'claude'
-    body = "import json, sys, time\nassert sys.argv[1:] == ['agents', '--json']\n"
+    ran = tmp_path / 'ran'  # the fake writes it first, so a failure is the program's, not a program not found
+    body = f"import json, sys, time\nopen({str(ran)!r}, 'w').close()\nassert sys.argv[1:] == ['agents', '--json']\n"
     body += {'ok': "print('[{\"pid\":10,\"sessionId\":\"s\"}]')", 'fail': 'sys.exit(2)',
              'bad': "print('{}')", 'timeout': 'time.sleep(2)'}[mode]
-    executable.write_text('#!' + sys.executable + '\n' + body + '\n')
-    executable.chmod(0o755)
+    fake_program(tmp_path, 'claude', body)
     monkeypatch.setenv('PATH', str(tmp_path))
     adapter = ClaudeAdapter(store)
     if mode == 'timeout':
-        adapter._deadline = time.monotonic() + .05
+        adapter._deadline = time.monotonic() + .5
     listing = adapter.listing()
     assert (listing is False) is (mode != 'ok')
+    assert ran.exists()
 
 
-class Inbox:
-    """A fake inbox socket taking `connections` connections, one line each, in order."""
-    def __init__(self, connections=1):
-        self.directory = tempfile.TemporaryDirectory(prefix='kaiusap-')
-        self.path = str(Path(self.directory.name) / 'inbox.sock')
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(self.path)
-        self.server.listen()
-        self.server.settimeout(3)
-        self.connections = connections
-        self.data = b''
-        self.received = []  # each connection's bytes
-        self.errors = []
-        self.thread = threading.Thread(target=self.receive)
-        self.thread.start()
-
-    def receive(self):
-        try:
-            for _ in range(self.connections):
-                connection, _ = self.server.accept()
-                data = b''
-                with connection:
-                    while chunk := connection.recv(8192):
-                        data += chunk
-                self.received.append(data)
-                self.data += data
-        except Exception as exc:
-            self.errors.append(exc)
-
-    def close(self):
-        self.thread.join(4)
-        self.server.close()
-        self.directory.cleanup()
-        assert not self.thread.is_alive() and not self.errors
+@pytest.mark.skipif(not system.WINDOWS, reason="Windows reads a caller's ancestors from its own process table")
+def test_windows_mcp_identity_walks_real_ancestors_past_the_launchers(tmp_path, monkeypatch, store):
+    """On Windows more processes stand between the MCP server and Claude than ps's three steps cover: here two
+    levels of Python, each through the venv's python.exe, between the caller and this test's process, standing in
+    for Claude."""
+    pids, chain = tmp_path / 'pids', tmp_path / 'chain.py'
+    chain.write_text('import os, subprocess, sys, time\n'
+                     'with open(sys.argv[2], "a") as f:\n    f.write(f"{os.getpid()}\\n")\n'
+                     'if int(sys.argv[1]):\n'
+                     '    subprocess.run([sys.executable, __file__, str(int(sys.argv[1]) - 1), sys.argv[2]])\n'
+                     'else:\n    time.sleep(60)\n')
+    top = subprocess.Popen([sys.executable, str(chain), '1', str(pids)])
+    try:
+        for _ in range(500):
+            if pids.exists() and len(pids.read_text().split()) == 2:
+                break
+            time.sleep(.01)
+        caller = int(pids.read_text().split()[-1])
+        me = os.getpid()
+        started = system.process_started(me)
+        start(store, sid='me', pid=me, process_started_at=started, at=started)  # the start hook runs once Claude runs
+        fake_program(tmp_path, 'claude',
+                     f"print('[{{\"pid\": {me}, \"sessionId\": \"me\", \"kind\": \"interactive\"}}]')")
+        monkeypatch.setenv('PATH', str(tmp_path))
+        identity = ClaudeAdapter(store).mcp_identity(parent_pid=caller)
+    finally:
+        for pid in reversed([int(p) for p in pids.read_text().split()] if pids.exists() else []):
+            try:  # each venv python.exe ends once the interpreter it started ends
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        top.kill()
+        top.wait()
+    assert (identity.session_key, identity.pid) == ('claude:me', me)
 
 
 def test_core_delivers_claude_recipient(rig, store):
     adapter, run, _ = rig
-    inbox = Inbox(connections=2)  # alpha's iam renames it first, then the notice
+    inbox = FakeInbox()  # alpha's iam renames it first, then the notice
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path)
         run.rows = [{'pid': 10, 'sessionId': 'old'}]
@@ -424,7 +428,7 @@ def test_core_delivers_claude_recipient(rig, store):
         assert events[0]['binding'] == handles(store)['alpha']['id']
     finally:
         inbox.close()
-    rename, post = inbox.received
+    rename, post = inbox.frames
     assert rename == b'{"type":"control","action":"rename","name":"alpha","session_id":"old"}\n'
     assert post.endswith(b'\n') and post.count(b'\n') == 1
     assert json.loads(post) == {'type': 'user', 'message': {'role': 'user', 'content': notice(message)}, 'session_id': 'old'}
@@ -466,6 +470,7 @@ class FaultSocket:
     ('connect_timeout', 'stored', 'timeout'), ('early', 'stored', 'connect_failed'), ('write_timeout', 'stored', 'timeout'),
     ('partial', 'uncertain', 'no_confirmation'), ('partial_timeout', 'uncertain', 'no_confirmation'),
     ('close', 'uncertain', 'no_confirmation'), ('ok', 'delivered', None)])
+@unix_inbox
 def test_socket_outcomes_and_limits(rig, store, tmp_path, mode, outcome, code):
     adapter, run, _ = rig
     path = tmp_path / 'inbox'
@@ -627,7 +632,8 @@ def test_clear_leaves_the_handle_and_places_the_new_session(rig, store):
     adapter, run, _ = rig
     start(store)
     bind(store, adapter)
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     item = event(store, socket=inbox.path)
     run.rows = [{'pid': 10, 'sessionId': 'new'}]
     result = follow(store, Providers({'claude': adapter}, store), item, deadline=time.monotonic() + 3)
@@ -644,7 +650,8 @@ def test_clear_leaves_the_handle_and_places_the_new_session(rig, store):
     offers = [r for r in store.rows('sessions/personas.jsonl') if r.get('offered')]
     assert offers == [{**offers[0], 'session_key': 'claude:new', 'offered': 'alpha', 'from': 'claude:old'}]
     name = retirement_name('alpha', item['at'])
-    assert json.loads(inbox.data) == {'type': 'control', 'action': 'rename', 'name': name, 'session_id': 'new'}
+    assert json.loads(b"".join(inbox.frames)) == {'type': 'control', 'action': 'rename', 'name': name,
+                                                  'session_id': 'new'}
     named = [e for e in store.events() if e['event'] == 'named' and e['kind'] == 'fresh']
     assert named[-1]['name'] == name and named[-1]['session_key'] == 'claude:new'
 
@@ -855,7 +862,7 @@ def test_mirror_retirement_and_current_binding_wins(rig, store):
     retired = result['hookSpecificOutput']['sessionTitle']
     # <handle>~<yymmddhhmmss>, the local time of the line that ended the binding, to the second.
     assert re.fullmatch(r'alpha~\d{12}', retired)
-    assert retired == 'alpha~' + instant(left_at).astimezone().strftime('%y%m%d%H%M%S')
+    assert retired == 'alpha~' + datetime.fromisoformat(left_at).astimezone().strftime('%y%m%d%H%M%S')
     assert adapter.mirror_output(title_event(title=retired)) == {}
     assert [e for e in store.events() if e['kind'] == 'retired'][0]['binding'] == ended[0]['id']
     bind(store, adapter)
@@ -1008,12 +1015,14 @@ def test_branch_renames_the_copy_at_once_over_the_inbox_socket(rig, store):
     start(store)
     bind(store, adapter)
     run.rows = [{'pid': 10, 'sessionId': 'new'}]
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     result = follow(store, Providers({'claude': adapter}, store), event(store, kind='fork', socket=inbox.path),
                     deadline=time.monotonic() + 3)
     inbox.close()
-    assert result['moved'] and json.loads(inbox.data) == {'type': 'control', 'action': 'rename', 'name': 'alpha',
-                                                          'session_id': 'new'}
+    assert result['moved'] and json.loads(b"".join(inbox.frames)) == {'type': 'control', 'action': 'rename',
+                                                                      'name': 'alpha',
+                                                                      'session_id': 'new'}
     named = [e for e in store.events() if e['event'] == 'named' and e['kind'] == 'handle']
     assert named[-1]['name'] == 'alpha' and named[-1]['session_key'] == 'claude:new'
 
@@ -1025,7 +1034,8 @@ def test_the_first_prompt_after_a_branch_names_the_copy_over_claudes_branch_titl
     start(store)
     bind(store, adapter)
     run.rows = [{'pid': 10, 'sessionId': 'new'}]
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     follow(store, Providers({'claude': adapter}, store), event(store, kind='fork', socket=inbox.path),
            deadline=time.monotonic() + 3)
     inbox.close()
@@ -1207,6 +1217,7 @@ def test_claude_whoami_json_through_cli_in_test_order(rig, store, tmp_path, case
         assert 'claude --resume old' in result['fix'] and 'claude stop job12345' in result['fix']
 
 
+@unix_inbox
 @pytest.mark.parametrize('phase,outcome', [('connect', 'stored'), ('write', 'uncertain'), ('close', 'uncertain')])
 def test_delivery_deadlines_cover_write_and_close_together(rig, store, tmp_path, phase, outcome):
     adapter, run, clock = rig
@@ -1292,7 +1303,8 @@ def claude_core(store, provider, sid='old', pid=10):
 
 def test_iam_renames_the_session_at_once_through_its_inbox(rig, store):
     adapter, run, _ = rig
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path)
         # Another process's record for the session isn't the binding's; its socket isn't used.
@@ -1302,7 +1314,7 @@ def test_iam_renames_the_session_at_once_through_its_inbox(rig, store):
     finally:
         inbox.close()
     assert result['warnings'] == [] and handles(store)['alpha']['session_key'] == 'claude:old'
-    assert inbox.received == [b'{"type":"control","action":"rename","name":"alpha","session_id":"old"}\n']
+    assert inbox.frames == [b'{"type":"control","action":"rename","name":"alpha","session_id":"old"}\n']
     binding = handles(store)['alpha']
     named = [e for e in store.events() if e['event'] == 'named']
     assert [(e['binding'], e['kind'], e['name'], e['retry'], e['session_key']) for e in named] == [
@@ -1314,6 +1326,7 @@ def test_iam_renames_the_session_at_once_through_its_inbox(rig, store):
     assert adapter.mirror_output(title_event()) == {}
 
 
+@unix_inbox
 @pytest.mark.parametrize('mode', ['no_socket', 'connect', 'connect_timeout', 'permission', 'partial', 'close'])
 def test_iam_rename_not_written_in_full_leaves_the_name_to_the_hook(rig, store, tmp_path, mode):
     adapter, run, _ = rig
@@ -1332,9 +1345,11 @@ def test_iam_rename_not_written_in_full_leaves_the_name_to_the_hook(rig, store, 
     assert adapter.mirror_output(title_event(title='something'))['hookSpecificOutput']['sessionTitle'] == 'alpha'
 
 
+@unix_inbox
 def test_iam_already_held_sends_nothing(rig, store, tmp_path):
     adapter, run, _ = rig
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path)
         bind(store, adapter)
@@ -1345,13 +1360,24 @@ def test_iam_already_held_sends_nothing(rig, store, tmp_path):
     assert bind(store, adapter)['already_held'] and not made
 
 
-def test_iam_retires_a_running_session_named_the_handle_at_once(rig, store):
-    adapter, run, _ = rig
+@pytest.fixture
+def bound(rig, store):
+    """Providers with the Claude adapter, and the session old started on a fake inbox and bound to alpha. A test
+    closes the inbox before reading what it received; teardown closes it otherwise."""
+    adapter, _, _ = rig
     providers = Providers({'claude': adapter}, store)
-    inbox = Inbox(connections=2)
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
+    start(store, socket=inbox.path)
+    bind(store, providers)
+    yield providers, inbox
+    inbox.close()
+
+
+def test_iam_retires_a_running_session_named_the_handle_at_once(rig, store, bound):
+    adapter, run, _ = rig
+    providers, inbox = bound
     try:
-        start(store, socket=inbox.path)
-        bind(store, providers)
         old = handles(store)['alpha']
         start(store, sid='new', pid=20, at='2026-11-01T00:00:05Z')
         run.rows = [{'pid': 10, 'sessionId': 'old', 'name': 'alpha', 'kind': 'interactive', 'cwd': '/fixture'}]
@@ -1361,7 +1387,7 @@ def test_iam_retires_a_running_session_named_the_handle_at_once(rig, store):
         inbox.close()
     retired = retirement_name('alpha', handles(store)['alpha']['at'])
     assert result['warnings'] == [] and result['moved_from']['session_key'] == 'claude:old'
-    assert inbox.received == [rename_line('alpha'), rename_line(retired)]
+    assert inbox.frames == [rename_line('alpha'), rename_line(retired)]
     events = [e for e in store.events() if e['event'] == 'named' and e['kind'] == 'retired']
     assert [(e['binding'], e['name'], e['session_key']) for e in events] == [(old['id'], retired, 'claude:old')]
     # Done at once: the old session's next hook neither renames it again nor writes another event.
@@ -1371,13 +1397,10 @@ def test_iam_retires_a_running_session_named_the_handle_at_once(rig, store):
 
 
 @pytest.mark.parametrize('case', ['no_name', 'other_name', 'listing_failed', 'not_listed', 'holds_another'])
-def test_retirement_waits_for_the_hook_unless_the_listing_shows_the_handles_name(rig, store, case):
+def test_retirement_waits_for_the_hook_unless_the_listing_shows_the_handles_name(rig, store, bound, case):
     adapter, run, _ = rig
-    providers = Providers({'claude': adapter}, store)
-    inbox = Inbox(connections=2 if case == 'holds_another' else 1)
+    providers, inbox = bound
     try:
-        start(store, socket=inbox.path)
-        bind(store, providers)
         start(store, sid='new', pid=20, at='2026-11-01T00:00:05Z')
         entry = {'pid': 10, 'sessionId': 'old', 'kind': 'interactive', 'name': 'alpha'}
         if case == 'no_name':
@@ -1400,34 +1423,32 @@ def test_retirement_waits_for_the_hook_unless_the_listing_shows_the_handles_name
     assert not [e for e in store.events() if e['event'] == 'named' and e['kind'] == 'retired']
     if case == 'holds_another':
         # beta's own rename is sent; alpha's retirement is the hook's, which records it done.
-        assert inbox.received == [rename_line('alpha'), rename_line('beta')]
+        assert inbox.frames == [rename_line('alpha'), rename_line('beta')]
         assert adapter.mirror_output(title_event(title='beta')) == {}
         assert [e['name'] for e in store.events() if e['event'] == 'named' and e['kind'] == 'retired'] == [None]
         return
-    assert inbox.received == [rename_line('alpha')]
+    assert inbox.frames == [rename_line('alpha')]
     left_at = list(store.rows('handles.jsonl'))[-1]['at']
     title = adapter.mirror_output(title_event(title='alpha'))['hookSpecificOutput']['sessionTitle']
     assert title == retirement_name('alpha', left_at)
 
 
-def test_release_retires_at_once(rig, store):
+def test_release_retires_at_once(rig, store, bound):
     adapter, run, _ = rig
-    providers = Providers({'claude': adapter}, store)
-    inbox = Inbox(connections=2)
+    providers, inbox = bound
     try:
-        start(store, socket=inbox.path)
-        bind(store, providers)
         run.rows = [{'pid': 10, 'sessionId': 'old', 'name': 'alpha', 'kind': 'interactive'}]
         result = claude_core(store, providers).run('release', {})
     finally:
         inbox.close()
     release = list(store.rows('handles.jsonl'))[-1]
     assert result['handle'] == 'alpha' and result['warnings'] == [] and release['reason'] == 'release'
-    assert inbox.received == [rename_line('alpha'), rename_line(retirement_name('alpha', release['at']))]
+    assert inbox.frames == [rename_line('alpha'), rename_line(retirement_name('alpha', release['at']))]
     assert [e['name'] for e in store.events() if e['event'] == 'named' and e['kind'] == 'retired'] == [
         retirement_name('alpha', release['at'])]
 
 
+@unix_inbox
 @pytest.mark.parametrize('reason', ['fresh-start', 'rewind', 'moved-background'])
 def test_hook_moves_send_no_rename_line(rig, store, reason):
     """Hook moves are named by the hooks' sessionTitle, as before; nothing is sent on a socket."""
@@ -1580,10 +1601,12 @@ def session_calls(tmux):
     return [c for c in tmux.calls if c[0] in {'list-panes', 'rename-session'}]
 
 
+@no_tmux
 def test_tmux_session_names_follows_by_default(rig, store, tmux):
     adapter, _, _ = rig
     pane, = tmux.add('0')
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path, tmux_pane=tmux.key(pane))
         assert bind(store, adapter)['warnings'] == []
@@ -1593,11 +1616,13 @@ def test_tmux_session_names_follows_by_default(rig, store, tmux):
     assert tmux.name(pane) == 'alpha'
 
 
+@no_tmux
 def test_tmux_session_names_off_does_nothing(rig, store, tmux):
     adapter, _, _ = rig
     follow_setting(store, 'off')
     pane, = tmux.add('0')
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path, tmux_pane=tmux.key(pane))
         bind(store, adapter)
@@ -1608,11 +1633,13 @@ def test_tmux_session_names_off_does_nothing(rig, store, tmux):
     assert session_calls(tmux) == [] and tmux.name(pane) == '0' and tmux.titles(pane) == {}
 
 
+@no_tmux
 def test_iam_renames_a_single_pane_tmux_session_once_the_name_is_applied(rig, store, tmux):
     adapter, _, _ = rig
     follow_setting(store)
     pane, = tmux.add('0')
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path, tmux_pane=tmux.key(pane))
         assert bind(store, adapter)['warnings'] == []
@@ -1688,6 +1715,7 @@ def test_tmux_session_with_more_than_one_pane_is_never_renamed(rig, store, tmux,
     assert tmux.titles(pane) == {}
 
 
+@no_tmux
 def test_retirement_renames_before_the_mirror_in_one_call(rig, store, tmux):
     """A handle moving between two tmux sessions: the retirement frees the name first."""
     adapter, run, _ = rig
@@ -1695,7 +1723,7 @@ def test_retirement_renames_before_the_mirror_in_one_call(rig, store, tmux):
     providers = Providers({'claude': adapter}, store)
     old_pane, = tmux.add('0')
     new_pane, = tmux.add('1')
-    old_inbox, new_inbox = Inbox(connections=2), Inbox()
+    old_inbox, new_inbox = FakeInbox(), FakeInbox()  # tmux: never on Windows, so no tokens
     try:
         start(store, socket=old_inbox.path, tmux_pane=tmux.key(old_pane))
         bind(store, providers)
@@ -1715,12 +1743,14 @@ def test_retirement_renames_before_the_mirror_in_one_call(rig, store, tmux):
     assert renames == ['alpha', retired, 'alpha']
 
 
+@no_tmux
 def test_tmux_name_collision_is_skipped_with_iams_warning(rig, store, tmux):
     adapter, _, _ = rig
     follow_setting(store)
     tmux.add('alpha')  # the user's own tmux session already has the name
     pane, = tmux.add('0')
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path, tmux_pane=tmux.key(pane))
         result = bind(store, adapter)
@@ -1732,13 +1762,15 @@ def test_tmux_name_collision_is_skipped_with_iams_warning(rig, store, tmux):
     assert warning in (store.root / 'hook-errors.log').read_text()
 
 
+@no_tmux
 @pytest.mark.parametrize('source', ['startup', 'resume'])
 def test_start_renames_a_tmux_session_with_another_name(rig, store, tmux, source):
     """At start: a session holding a handle, named the handle, in a tmux session named `0` after a reboot."""
     adapter, _, _ = rig
     follow_setting(store)
     pane, = tmux.add('0')
-    inbox = Inbox()
+    inbox = FakeInbox()
+    inbox.admit(store, 'old', 'new')  # on Windows, the token each session posts with
     try:
         start(store, socket=inbox.path)
         bind(store, adapter)
@@ -1754,7 +1786,8 @@ def test_start_renames_a_tmux_session_with_another_name(rig, store, tmux, source
 
 
 def test_prompt_hook_renames_only_within_its_budget(rig, store, tmux):
-    """The prompt hook's rename is new work after the name is committed: past 50 ms it waits for the next start."""
+    """The prompt hook's rename is new work after the name is committed: past its budget it waits for the next
+    start."""
     from kaiusap.hooks import HookBudget
     adapter, _, _ = rig
     follow_setting(store)
@@ -2044,7 +2077,7 @@ def test_activity_ignores_records_from_before_the_process_started(store, tmp_pat
 def test_the_native_part_writes_the_activity_records_and_prints_nothing(store, tmp_path, event, extra, expected):
     # `activity`: record-only constant hooks, written by the native part alone, with no output, so Stop
     # never keeps Claude from stopping and PermissionRequest never decides.
-    binary = Path(sys.executable).parent / "kaiusap"
+    binary = NATIVE
     payload = {"session_id": "s-1", "transcript_path": "/t.jsonl", "cwd": "/w", "permission_mode": "default",
                "hook_event_name": event, **extra}
     result = subprocess.run([str(binary), "hook", "claude", event], input=json.dumps(payload), text=True,

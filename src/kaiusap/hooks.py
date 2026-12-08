@@ -1,10 +1,11 @@
 """Hook orchestration; provider rules remain in the adapters."""
 import json
 import os
-import signal
 import sys
 import time
 from contextlib import contextmanager
+
+from . import system
 
 
 START_OUTPUT_RESERVE = .100  # the last 0.1 s of the start hook's 3 s, for output only
@@ -13,6 +14,12 @@ START_OUTPUT_RESERVE = .100  # the last 0.1 s of the start hook's 3 s, for outpu
 # refusal (`screen_timeout`) when the decision isn't made by then.
 SCREEN_BUDGET = 1
 SCREEN_OUTPUT_RESERVE = .100
+# A constant hook admits no new work after this, from the hook's start; its committed output may finish
+# until COMMITTED. macOS and Linux give the Python side 100 ms, since Python and its imports alone can take
+# most of 50 ms on a slower machine. Windows gives it 0.6 s, since most of it goes to starting Python and
+# its imports there, 0.35 s the first time after an install.
+CONSTANT_BUDGET = .600 if system.WINDOWS else .100
+COMMITTED = 1
 
 
 class HookHardTimeout(TimeoutError):
@@ -222,14 +229,23 @@ def dispatch(provider, name, payload, deadline, budget=None):
 
 def native_record(entry, provider, name, payload, deadline):
     """Python decided the input is not a notice; the native helper performs only the fixed-shape appends."""
-    import subprocess
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('native record deadline reached')
-    result = subprocess.run([entry, '__hook_record', provider, name], input=json.dumps(payload),
-                            text=True, capture_output=True, timeout=remaining)
+    result = system.run([entry, '__hook_record', provider, name], input=json.dumps(payload),
+                        text=True, encoding='utf-8' if system.WINDOWS else None,
+                        capture_output=True, timeout=remaining)
     if result.returncode or not json.loads(result.stdout).get('recorded'):
         raise OSError('native record helper failed')
+
+
+def hook_place(provider, event, payload):
+    """Which hook a logged failure was in: the provider, the hook and its session, when the input names one."""
+    session = payload.get('session_id')
+    if not (isinstance(session, str) and session and len(session) <= 100
+            and all(c.isalnum() or c in '-_.' for c in session)):
+        session = 'unknown'
+    return f' (in {provider} {event}, session {session})'
 
 
 def main(argv):
@@ -237,48 +253,53 @@ def main(argv):
     timer = False
     budget_state = None
     screen = None
+    where = ''
     try:
         from .adapters import ADAPTERS
         if len(argv) != 2 or argv[0] not in ADAPTERS:
             raise ValueError('expected hook <' + '|'.join(sorted(ADAPTERS)) + '> <event>')
         provider, event = argv
-        payload = json.load(sys.stdin)
+        payload = json.loads(sys.stdin.buffer.read())  # UTF-8 JSON, whatever the locale says
         if not isinstance(payload, dict):
             raise ValueError('hook input must be an object')
+        where = hook_place(provider, event, payload)
         from .adapters import adapter_class
         kind = adapter_class(provider)
         start = event in kind.start_events
         if event in kind.screen_events:
             # From here a failure or a missed deadline prints the screen's refusal (below), never nothing.
             screen = (kind, payload)
-        budget = 3 if start else SCREEN_BUDGET if screen else .050
-        grace = 0 if start or screen else .950  # a constant hook's committed output may finish until 1 s
-        remaining = float(os.environ['KAIUSAP_HOOK_END']) - time.time() if 'KAIUSAP_HOOK_END' in os.environ else budget
-        hard_remaining = (float(os.environ['KAIUSAP_HOOK_HARD_END']) - time.time()
+        budget = 3 if start else SCREEN_BUDGET if screen else CONSTANT_BUDGET
+        grace = 0 if start or screen else COMMITTED - CONSTANT_BUDGET
+        # The time left, as of one reading of both clocks: the deadlines count from that reading, so the time
+        # Python took to get here isn't taken off twice. Without the native entry's ends, from `started`.
+        read, wall = time.monotonic(), system.wall()
+        remaining = (float(os.environ['KAIUSAP_HOOK_END']) - wall if 'KAIUSAP_HOOK_END' in os.environ
+                     else budget - (read - started))
+        hard_remaining = (float(os.environ['KAIUSAP_HOOK_HARD_END']) - wall
                           if 'KAIUSAP_HOOK_HARD_END' in os.environ else remaining + grace)
         if 'KAIUSAP_HOOK_START' in os.environ:
             # The adapter's own budget, from the hook's start: the native entry gives a provider without
             # a native part the start hook's deadline, since only a part says which hook an event is.
-            own = float(os.environ['KAIUSAP_HOOK_START']) + budget - time.time()
+            own = float(os.environ['KAIUSAP_HOOK_START']) + budget - wall
             remaining = min(remaining, own)
             hard_remaining = min(hard_remaining, own + grace)
         if screen:
             # The decision stops at 0.9 s; the rest of the 1 s is for printing it, or the refusal.
             remaining -= SCREEN_OUTPUT_RESERVE
             hard_remaining = remaining
-        deadline = started + remaining
+        deadline = read + remaining
         if remaining <= 0:
             raise TimeoutError('hook deadline reached')
         if not start:
-            budget_state = HookBudget(deadline, time.monotonic() + hard_remaining)
+            budget_state = HookBudget(deadline, read + hard_remaining)
         else:
             # The start hook's cutoff: no new work after 2.9 s; the rest of the 3 s is for output.
-            budget_state = HookBudget(deadline - START_OUTPUT_RESERVE, time.monotonic() + hard_remaining)
+            budget_state = HookBudget(deadline - START_OUTPUT_RESERVE, read + hard_remaining)
             deadline -= START_OUTPUT_RESERVE
-        def expired(signum, frame):
+        def expired():
             raise HookHardTimeout('hook hard deadline reached')
-        signal.signal(signal.SIGALRM, expired)
-        signal.setitimer(signal.ITIMER_REAL, max(.000001, hard_remaining))
+        system.arm(read + hard_remaining - time.monotonic(), expired)
         timer = True
         output = dispatch(provider, event, payload, deadline, budget=budget_state)
         if time.monotonic() > deadline and not (budget_state and budget_state.committed):
@@ -286,7 +307,7 @@ def main(argv):
         if screen:
             # Decided in time: no alarm may interrupt its output. The decision is printed even when it is
             # `{}` (allow), so the native entry can tell a decision from no answer.
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            system.disarm()
             if output is not None:
                 print(json.dumps(output), flush=True)
         elif output:
@@ -297,7 +318,7 @@ def main(argv):
             # root caller, or a call the screen lets through) prints nothing.
             try:
                 if timer:
-                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    system.disarm()
                 refusal = screen[0].screen_timeout(event, screen[1])
                 if refusal:
                     print(json.dumps(refusal), flush=True)
@@ -306,14 +327,15 @@ def main(argv):
         try:
             root = os.environ.get('KAIUSAP_HOME', os.path.expanduser('~/.kaiusap'))
             os.makedirs(root, mode=0o700, exist_ok=True)
-            with open(os.path.join(root, 'hook-errors.log'), 'a') as log:
+            with system.stream(os.path.join(root, 'hook-errors.log'), 'a') as log:
                 from .storeformat import NewerFormat
                 # A store of a newer format says which kaiusap to install.
                 detail = str(exc) if isinstance(exc, (TimeoutError, NewerFormat)) else 'hook failed'
-                log.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + ' ' + type(exc).__name__ + ': ' + detail + '\n')
+                log.write(system.utc_text(system.utcnow()) + ' ' + type(exc).__name__ + ': ' + detail
+                          + where + '\n')
         except Exception:
             pass
     finally:
         if timer:
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            system.disarm()
     return 0

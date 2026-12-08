@@ -31,8 +31,11 @@ def count(ctx, survey):
             pass
     if survey.codex or survey.opencode:
         try:
-            code, out = ctx.run(["ps", "-axww", "-o", "args="], LISTING_LIMIT)
-            lines = out.splitlines() if code == 0 else None
+            if ctx.windows:
+                lines = ctx.command_lines()  # Windows has no ps: the same lines, from Windows' own process list
+            else:
+                code, out = ctx.run(["ps", "-axww", "-o", "args="], LISTING_LIMIT)
+                lines = out.splitlines() if code == 0 else None
         except (OSError, ValueError, subprocess.TimeoutExpired):
             lines = None
         if lines is not None:

@@ -1,10 +1,10 @@
 """Provider-independent projections and message validation."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import re
 
 from .errors import Error
-from .store import instant
+from . import system
 
 DEFAULTS = {"max_depth": 6, "max_per_pair_per_hour": 240, "max_per_hour": 600,
             "chain_join_minutes": 30, "wake_detached": True, "unread_note_days": 30,
@@ -116,7 +116,7 @@ def load_settings(store):
     from .adapters import provider_settings
     defaults = {**DEFAULTS, **provider_settings()}
     try:
-        data = json.loads((store.root / "settings.json").read_text())
+        data = json.loads(system.read_text(store.root / "settings.json"))
         if not isinstance(data, dict):
             raise ValueError()
         for key, default in defaults.items():
@@ -135,7 +135,7 @@ def load_settings(store):
 def retirement_name(handle, left_at):
     """The name for a session that lost `handle`: `<handle>~<yymmddhhmmss>`, the local date and time,
     to the second, of the handle line's `at` (amended 2026-11-08 17:36 EST; it was `<handle>~<yyyymmdd>`)."""
-    return f"{handle}~{instant(left_at).astimezone().strftime('%y%m%d%H%M%S')}"
+    return f"{handle}~{system.local_stamp(datetime.fromisoformat(left_at))}"
 
 
 def last_directory(store, session_key):
@@ -151,11 +151,11 @@ def last_directory(store, session_key):
 def prompted_since(store, session_key, created):
     """Whether the session has a prompt record newer than `created`: such a prompt ends its chain.
     Scans backward and stops at lines more than 3 s older than `created`."""
-    created = instant(created)
+    created = datetime.fromisoformat(created)
     floor = created - timedelta(seconds=3)
     for row in store.rows("sessions/prompts.jsonl", reverse=True):
         try:
-            at = instant(row["at"])
+            at = datetime.fromisoformat(row["at"])
         except (KeyError, ValueError, TypeError, AttributeError):
             continue
         if at < floor:
@@ -233,7 +233,7 @@ class Personas:
                 continue  # a move with a handle is its handles.jsonl line
             self.add(source, at, target)
         for targets in self.edges.values():
-            targets.sort(key=lambda edge: instant(edge[0]))
+            targets.sort(key=lambda edge: datetime.fromisoformat(edge[0]))
 
     def add(self, source, at, target):
         self.edges.setdefault(source, []).append((at, target))
@@ -255,14 +255,14 @@ class Personas:
 
     def path(self, session_key, at=None):
         """The continuations followed from `session_key` as it was at `at`: [(at, session key)], oldest first."""
-        steps, when = [], instant(at) if at else None
+        steps, when = [], datetime.fromisoformat(at) if at else None
         while session_key and len(steps) < 1024:
             following = next(((edge_at, target) for edge_at, target in self.edges.get(session_key, ())
-                              if when is None or instant(edge_at) > when), None)
+                              if when is None or datetime.fromisoformat(edge_at) > when), None)
             if not following:
                 break
             steps.append(following)
-            when, session_key = instant(following[0]), following[1]
+            when, session_key = datetime.fromisoformat(following[0]), following[1]
         return steps
 
     def current(self, session_key, at=None):
@@ -271,14 +271,14 @@ class Personas:
         if not session_key:
             return session_key
         seen = 0
-        when = instant(at) if at else None
+        when = datetime.fromisoformat(at) if at else None
         while seen < 1024:
             seen += 1
             following = next(((edge_at, target) for edge_at, target in self.edges.get(session_key, ())
-                              if when is None or instant(edge_at) > when), None)
+                              if when is None or datetime.fromisoformat(edge_at) > when), None)
             if not following:
                 return session_key
-            when, session_key = instant(following[0]), following[1]
+            when, session_key = datetime.fromisoformat(following[0]), following[1]
         return session_key
 
     def recipient(self, message, bindings):
@@ -309,20 +309,20 @@ def open_offers(store, offered=None, session_key=None, source=None):
                 source and row.get("from") != source):
             continue
         pair = (row.get("session_key"), row["offered"])
-        if pair not in latest or instant(row["at"]) > instant(latest[pair]["at"]):
+        if pair not in latest or datetime.fromisoformat(row["at"]) > datetime.fromisoformat(latest[pair]["at"]):
             latest[pair] = row
     if not latest:
         return []
     moved, restarted = {}, {}
     for line in store.rows("handles.jsonl"):
         if isinstance(line.get("at"), str) and line.get("handle"):
-            moved.setdefault(line["handle"], []).append(instant(line["at"]))
+            moved.setdefault(line["handle"], []).append(datetime.fromisoformat(line["at"]))
     for row in store.rows("sessions/starts.jsonl"):
         if row.get("source") == "resume" and isinstance(row.get("at"), str):
-            restarted.setdefault(row.get("session_key"), []).append(instant(row["at"]))
+            restarted.setdefault(row.get("session_key"), []).append(datetime.fromisoformat(row["at"]))
     found = []
     for (key, handle), row in latest.items():
-        since = instant(row["at"])
+        since = datetime.fromisoformat(row["at"])
         if any(at > since for at in moved.get(handle, ())) or any(at > since for at in restarted.get(key, ())):
             continue
         found.append(row)
@@ -391,7 +391,7 @@ class MailView:
         # A read is a receipt only when its reader was the message's persona holding a handle; the
         # event records that decision, so every receipt of the message counts, whatever handle it held then.
         return sorted((e for e in self.by_message.get(message["id"], [])
-                       if e["event"] == "read" and e.get("receipt")), key=lambda e: instant(e["at"]))
+                       if e["event"] == "read" and e.get("receipt")), key=lambda e: datetime.fromisoformat(e["at"]))
 
     def state(self, message):
         if message["reply_needed"] and any(e["event"] == "moot" for e in self.by_message.get(message["id"], [])):
@@ -415,12 +415,13 @@ class MailView:
         for side in ("to", "from"):
             steps = self.personas.path(message[side]["session_key"], message["created"])
             owner = steps[-1][1] if steps else message[side]["session_key"]
+            created = datetime.fromisoformat(message["created"])
             moved += [at for at, _ in steps] + [at for at in self.holder_changes(owner)
-                                                if instant(at) > instant(message["created"])]
+                                                if datetime.fromisoformat(at) > created]
         times = [message["created"], *(e["at"] for e in self.receipts(message)),
                  *(e["at"] for e in events if e["event"] in {"moot", "attempt", "delivery"}),
                  *self.replied_at.get(message["id"], []), *moved]
-        return max(times, key=instant)
+        return max(times, key=datetime.fromisoformat)
 
     def unread(self, handle):
         """The unread messages whose recipient is `handle` now. A reply or moot is not a read receipt."""
@@ -438,7 +439,7 @@ class MailView:
         events = self.by_message.get(message["id"], [])
         deliveries = [e for e in events if e["event"] == "delivery"]
         if deliveries:
-            last = max(deliveries, key=lambda e: instant(e["at"]))
+            last = max(deliveries, key=lambda e: datetime.fromisoformat(e["at"]))
             return last["outcome"], last["reason_code"]
         if any(e["event"] == "attempt" for e in events):
             return "uncertain", "no_confirmation"
@@ -449,13 +450,13 @@ class MailView:
         for e in self.events:
             if e["event"] != "attempt" or e.get("to_session_key") != session_key:
                 continue
-            age = (instant(at) - instant(e["at"])).total_seconds()
+            age = (datetime.fromisoformat(at) - datetime.fromisoformat(e["at"])).total_seconds()
             if not 0 <= age <= minutes * 60:
                 continue
             message = next((m for m in self.messages if m["id"] == e["message_id"]), None)
             if message and self.outcome(message)[0] != "stored":
                 candidates.append((e, message))
-        return max(candidates, key=lambda pair: instant(pair[0]["at"]))[1] if candidates else None
+        return max(candidates, key=lambda pair: datetime.fromisoformat(pair[0]["at"]))[1] if candidates else None
 
 
 def fresh_pending(events, session_key):

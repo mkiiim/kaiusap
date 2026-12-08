@@ -12,12 +12,15 @@ import re
 import time
 
 from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, tmux
-from .daemon import Daemon, DaemonError, Deadline, RpcError, TURN_LIMIT, find_daemon, linux_start_time, run_command, time_locale_env
+from .daemon import (Daemon, DaemonError, Deadline, RpcError, TURN_LIMIT, find_daemon, linux_start_time,
+                     time_locale_env, windows_args, windows_facts)
 from ..errors import Error
+from ..system import run_command
 from ..storeformat import NewerFormat
-from ..model import binding_history, fresh_pending, handles, held, instant, last_directory, load_settings, retirement_name
+from ..model import binding_history, fresh_pending, handles, held, last_directory, load_settings, retirement_name
 from ..notice import notice, notice_id
-from ..store import decoded, identifier, now
+from ..store import decoded, now
+from .. import system
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 TITLE = re.compile(rf"(?<![0-9a-f-])(?:(?P<full>{UUID})|(?P<prefix>[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{5}})\.\.\.)(?![0-9a-f-])")
@@ -48,8 +51,9 @@ SETUP_PLUGIN, SETUP_TITLE, SETUP_DAEMON, SETUP_APPROVAL = 2, 3, 4, 6
 HOOK_LABELS = ("session_start", "user_prompt_submit", "subagent_start")
 HOOK_KEYS = {label: f"kaiusap@kaiusap:hooks/hooks.json:{label}:0:0" for label in HOOK_LABELS}
 DEFAULT_TITLE_ITEMS = ["activity", "thread-name", "project-name"]  # Codex 0.166.0's defaults (tui status_surfaces.rs)
+APPROVAL_ITEM = "Codex hook approval"  # its `setup` item
 APPROVAL_FIX = "start Codex and choose Review hooks or Trust all"
-INSTALL_MARKETPLACE = "codex plugin marketplace add {repo}"
+INSTALL_MARKETPLACE = "codex plugin marketplace add {marketplace}"
 INSTALL_PLUGIN = "codex plugin add kaiusap@kaiusap"
 # The unknown caller: neither the records nor the daemon could place the thread.
 UNKNOWN = "kaiusap can't tell whether this Codex session is a subagent"
@@ -144,8 +148,7 @@ def thread_in_transcript(path):
 
 
 def parse_lstart(text):
-    local = datetime.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y").astimezone()
-    return local.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return system.utc_text(datetime.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y").astimezone())
 
 
 def lines_of(data):
@@ -169,8 +172,7 @@ def merged_lines(old, new):
     keys, last = [], earliest
     for line in combined:
         try:
-            stamp = instant(decoded(line)["at"])
-            last = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+            last = system.as_utc(datetime.fromisoformat(decoded(line)["at"]))
         except (KeyError, ValueError, TypeError, AttributeError):
             pass
         keys.append(last)
@@ -192,6 +194,26 @@ class Pane:
 
     def shows(self, thread_id):
         return bool(thread_id) and (self.thread == thread_id or (self.thread is None and self.prefix == thread_id[:29]))
+
+
+def plugin_versions(codex_home):
+    """Codex's copies of kaiusap's plugin: its version folders under the plugin cache, named as Codex names them
+    (letters, digits, `.`, `+`, `_` and `-`); none when there is no copy."""
+    from ..setup import MARKETPLACE
+    cache = codex_home / "plugins/cache" / MARKETPLACE / "kaiusap"
+    try:
+        return [p for p in cache.iterdir()
+                if p.is_dir() and re.fullmatch(r"[A-Za-z0-9._+-]+", p.name) and p.name not in {".", ".."}]
+    except OSError:
+        return []
+
+
+def plugin_entry(config):
+    """config.toml's [plugins."kaiusap@kaiusap"] table (`config` as read), or None when there is none."""
+    from ..setup import PLUGIN_ID
+    plugins = config.get("plugins") if isinstance(config, dict) else None
+    entry = plugins.get(PLUGIN_ID) if isinstance(plugins, dict) else None
+    return entry if isinstance(entry, dict) else None
 
 
 class CodexAdapter:
@@ -242,22 +264,18 @@ class CodexAdapter:
     @staticmethod
     def setup_plugin(setup, codex_home, config):
         """Installed when config.toml has [plugins."kaiusap@kaiusap"] and the plugin cache holds a version."""
-        from ..setup import MARKETPLACE, PLUGIN_ID, short
+        from ..setup import MARKETPLACE, PLUGIN_ID
         config = config or {}
         marketplaces = config.get("marketplaces") if isinstance(config.get("marketplaces"), dict) else {}
         known = isinstance(marketplaces.get(MARKETPLACE), dict)
-        plugins = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
-        entry = plugins.get(PLUGIN_ID)
-        configured = isinstance(entry, dict)
+        entry = plugin_entry(config)
+        configured = entry is not None
         enabled = entry.get("enabled", True) if configured else None
-        cache = codex_home / "plugins/cache" / MARKETPLACE / "kaiusap"
-        try:
-            cached = any(p.is_dir() and re.fullmatch(r"[A-Za-z0-9._+-]+", p.name) and p.name not in {".", ".."} for p in cache.iterdir())
-        except OSError:
-            cached = False
+        cached = bool(plugin_versions(codex_home))
         installed = configured and cached
         if installed and known and enabled is not False:
-            return setup.item("Codex plugin", True, f"{PLUGIN_ID} is installed in {short(codex_home)}")
+            return setup.item("Codex plugin", True,
+                              f"{PLUGIN_ID} is installed in {system.short(codex_home, setup.home)}")
         problems, steps = [], []
         if not known:
             problems.append(f"the marketplace {MARKETPLACE} isn't added")
@@ -267,14 +285,14 @@ class CodexAdapter:
                             " (its config.toml entry is missing)" if cached else " (its plugin cache is missing)"))
             steps.append(INSTALL_PLUGIN)
         if enabled is False:
-            problems.append(f"{PLUGIN_ID} is disabled in {short(codex_home / 'config.toml')} (enabled = false)")
+            problems.append(f"{PLUGIN_ID} is disabled in {system.short(codex_home / 'config.toml', setup.home)} "
+                            "(enabled = false)")
         return setup.item("Codex plugin", False, "; ".join(problems), setup.command(*steps) or f'[plugins."{PLUGIN_ID}"]\nenabled = true')
 
     @staticmethod
     def setup_title(setup, codex_home, config):
         """`thread-id` (or `session-id`) among Codex's [tui] terminal_title items."""
         import json
-        from ..setup import short
         tui = config.get("tui") if isinstance(config, dict) else None
         items = tui.get("terminal_title") if isinstance(tui, dict) else None
         current = [i for i in items if isinstance(i, str)] if isinstance(items, list) else None
@@ -282,22 +300,21 @@ class CodexAdapter:
         wanted = (current if current is not None else DEFAULT_TITLE_ITEMS) + ["thread-id"]
         line = "terminal_title = [" + ", ".join(json.dumps(i) for i in wanted) + "]"
         detail = None if done else (
-            f"{short(codex_home / 'config.toml')} couldn't be read" if config is None else
-            f"add under [tui] in {short(codex_home / 'config.toml')}")
+            f"{system.short(codex_home / 'config.toml', setup.home)} couldn't be read" if config is None else
+            f"add under [tui] in {system.short(codex_home / 'config.toml', setup.home)}")
         return setup.item("thread-id in Codex's [tui] terminal_title", done, detail, line)
 
     @staticmethod
     def setup_daemon(setup):
         """`codex app-server daemon version` with CODEX_HOME removed, 3 s."""
-        import shutil
-        from ..setup import short
-        if not shutil.which("codex", path=setup.environ.get("PATH", "")):
+        if not system.which("codex", setup.environ.get("PATH", "")):
             return setup.item("Codex daemon", False, "codex isn't on the PATH", "codex app-server daemon start")
         try:
             path, version = find_daemon(setup.run, Deadline(), setup.environ)
         except DaemonError as exc:
             return setup.item("Codex daemon", False, exc.detail, "codex app-server daemon start")
-        return setup.item("Codex daemon", True, f"running, app-server {version or 'unknown version'}, {short(path)}")
+        return setup.item("Codex daemon", True,
+                          f"running, app-server {version or 'unknown version'}, {system.short(path, setup.home)}")
 
     @staticmethod
     def setup_approval(setup, config):
@@ -313,13 +330,13 @@ class CodexAdapter:
             elif entry.get("enabled") is False:
                 disabled.append(label)
         if not missing and not disabled:
-            return setup.item("Codex hook approval", True, "approval recorded for all three hooks")
+            return setup.item(APPROVAL_ITEM, True, "approval recorded for all three hooks")
         problems = []
         if missing:
             problems.append("no approval recorded for " + ", ".join(missing))
         if disabled:
             problems.append("enabled = false for " + ", ".join(disabled))
-        return setup.item("Codex hook approval", False, "; ".join(problems), APPROVAL_FIX)
+        return setup.item(APPROVAL_ITEM, False, "; ".join(problems), APPROVAL_FIX)
 
     def __init__(self, store, run=None, codex_home=None, environ=None, clock=None, version="0.1.0", sleep=None):
         self.store = store
@@ -588,7 +605,7 @@ class CodexAdapter:
 
     def old_terminal_lines(self):
         try:
-            return lines_of((self.store.root / OLD_TERMINAL_MAP).read_bytes())
+            return lines_of(system.read_bytes(self.store.root / OLD_TERMINAL_MAP))
         except FileNotFoundError:
             return []
 
@@ -602,7 +619,7 @@ class CodexAdapter:
             yield from self.store.rows(self.terminal_map, reverse=reverse)
             return
         try:
-            data = (self.store.root / self.terminal_map).read_bytes()
+            data = system.read_bytes(self.store.root / self.terminal_map)
         except FileNotFoundError:
             data = b""
         rows = [row for row in map(decoded, merged_lines(old, lines_of(data))) if row is not None]
@@ -611,13 +628,13 @@ class CodexAdapter:
     def move_terminal_map(self, wait=MOVE_WAIT):
         """Move the terminal map from its old path into this adapter's directory, once.
 
-        Under the global lock, and the old file's append lock, so no older writer appends meanwhile: the old
-        lines and the new file's are merged into a temporary file without the new file's lock; then, under
-        that lock, the lines native and Python appended meanwhile are added at its end and it is renamed over
-        the new file. A writer that waited for the replaced file's lock finds it replaced and locks the new
-        one (`Store.locked`, and the native engine's append). Last, the old file is emptied, not removed, so
-        a writer still waiting for its lock appends where the readers look. Without the locks in time, or on
-        a store error, nothing changes: the readers keep merging both files, and a later call moves them."""
+        Under the global lock, and the old file's append lock, so no older writer appends meanwhile: the old lines and
+        the new file's are merged without the new file's lock; then, under that lock, the lines native and Python
+        appended meanwhile are added at their end and the whole is put in place (system.write_file, whose failed flush
+        or folder sync stops the move). A writer that waited for the replaced file's lock finds it replaced and locks
+        the new one (`Store.locked`, and the native engine's append). Last, the old file is emptied, not removed, so a
+        writer still waiting for its lock appends where the readers look. Without the locks in time, or on a store
+        error, nothing changes: the readers keep merging both files, and a later call moves them."""
         store = self.store
         if store is None or "lock" in store.holding:
             return
@@ -627,48 +644,34 @@ class CodexAdapter:
                 return
         except OSError:
             return
-        temp = None
         try:
             with store.locked("lock", time.monotonic() + wait), \
                     store.locked(OLD_TERMINAL_MAP, time.monotonic() + wait) as old_fd:
                 size = os.fstat(old_fd).st_size
-                lines = lines_of(os.pread(old_fd, size, 0)) if size else []
+                lines = lines_of(system.pread(old_fd, size, 0)) if size else []
                 if lines:
                     new = store.root / self.terminal_map
                     store._mkdir(new.parent)
                     try:
-                        before = new.read_bytes()
+                        before = system.read_bytes(new)
                     except FileNotFoundError:
                         before = b""
                     cut = before.rfind(b"\n") + 1  # whole lines only; the rest is read under the lock
-                    temp = new.with_name(".tmp-" + identifier())
-                    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    try:
-                        store._write(fd, b"".join(line + b"\n" for line in merged_lines(lines, lines_of(before[:cut]))))
-                        os.fsync(fd)
-                        with store.locked(self.terminal_map, time.monotonic() + wait) as new_fd:
-                            end = os.fstat(new_fd).st_size
-                            tail = os.pread(new_fd, end - cut, cut) if end > cut else b""
-                            if tail and not tail.endswith(b"\n"):
-                                tail += b"\n"
-                            store._write(fd, tail)
-                            os.fsync(fd)
-                            os.replace(temp, new)
-                            temp = None
-                            store._sync_dir(new.parent)
-                    finally:
-                        os.close(fd)
+                    merged = b"".join(line + b"\n" for line in merged_lines(lines, lines_of(before[:cut])))
+                    with store.locked(self.terminal_map, time.monotonic() + wait) as new_fd:
+                        end = os.fstat(new_fd).st_size
+                        tail = system.pread(new_fd, end - cut, cut) if end > cut else b""
+                        if tail and not tail.endswith(b"\n"):
+                            tail += b"\n"
+                        system.write_file(new, merged + tail, store.until, store.log, mode=0o600, sync_folder=True)
                 os.ftruncate(old_fd, 0)
-                os.fsync(old_fd)
+                system.sync(old_fd)
         except TimeoutError as exc:
             if type(exc) is not TimeoutError:
                 raise  # a hook's hard limit is not a lock wait: it still stops the hook
         except (OSError, NewerFormat) as exc:
             # A store of a newer format refuses the move; a read verb that began it still runs.
             store.log(f"terminal map move failed: {exc}")
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
 
     def panes(self, deadline=None):
         import subprocess
@@ -676,6 +679,8 @@ class CodexAdapter:
             raise DaemonError("timeout", "no time left to read panes")
         if self._panes is None:
             self._panes = []
+            if windows_facts(self.run):
+                return self._panes
             limit = (deadline or self.deadline()).limit(2)
             try:
                 code, out = self.run(["tmux", "-L", "default", "list-panes", "-a", "-F", PANE_FORMAT], limit, None)
@@ -732,6 +737,12 @@ class CodexAdapter:
         import subprocess
         if self.deadline().expired():
             raise DaemonError("timeout", "no time left to read processes")
+        if self._all_processes is None and windows_facts(self.run):
+            table = system.processes()
+            self._all_processes = None if table is None else [
+                args for args in (windows_args(pid, table) for pid in table) if args and classify_command(args)]
+            if self._all_processes is None:
+                return None
         if self._all_processes is None:
             try:
                 code, out = self.run(["ps", "-axww", "-o", "args="], self.deadline().limit(3), None)
@@ -778,11 +789,11 @@ class CodexAdapter:
 
     def pane_lines(self, pane, process, deadline=None):
         """The pane's terminal-map lines written in its current Codex process, newest first."""
-        started = instant(process[1])
+        started = datetime.fromisoformat(process[1])
         lines = []
         for row in self.terminal_rows(reverse=True):
             try:
-                at = instant(row["at"])
+                at = datetime.fromisoformat(row["at"])
             except (KeyError, ValueError, TypeError):
                 continue
             if at < started - timedelta(seconds=3):
@@ -793,27 +804,27 @@ class CodexAdapter:
                 lines.append(row)
             elif row.get("source") == "prompt" and at >= started + TRUST_SLACK:
                 lines.append(row)
-        return sorted(lines, key=lambda row: instant(row["at"]), reverse=True)
+        return sorted(lines, key=lambda row: datetime.fromisoformat(row["at"]), reverse=True)
 
     def trusted(self, pane, thread, deadline=None):
         """The trust test: a non-compact start or a prompt record at least 1 s newer than the pane's process."""
         process = self.process_of(pane, deadline)
         if not process:
             return False
-        floor = instant(process[1]) + TRUST_SLACK
+        floor = datetime.fromisoformat(process[1]) + TRUST_SLACK
         record = self.store.latest("sessions/starts.jsonl", lambda r: r.get("provider") == "codex" and r.get("session_id") == thread
                                    and r.get("source") not in {"compact", "subagent"}, process_started_at=process[1])
-        if record and instant(record["at"]) >= floor:
+        if record and datetime.fromisoformat(record["at"]) >= floor:
             return True
         prompt = self.store.latest("sessions/prompts.jsonl", lambda r: r.get("provider") == "codex" and r.get("session_id") == thread,
                                    process_started_at=process[1])
-        return bool(prompt and instant(prompt["at"]) >= floor)
+        return bool(prompt and datetime.fromisoformat(prompt["at"]) >= floor)
 
     def prompted_in(self, thread, process):
-        floor = instant(process[1]) + TRUST_SLACK
+        floor = datetime.fromisoformat(process[1]) + TRUST_SLACK
         prompt = self.store.latest("sessions/prompts.jsonl", lambda r: r.get("provider") == "codex" and r.get("session_id") == thread,
                                    process_started_at=process[1])
-        return bool(prompt and instant(prompt["at"]) >= floor)
+        return bool(prompt and datetime.fromisoformat(prompt["at"]) >= floor)
 
     # ----- the daemon -------------------------------------------------
 
@@ -834,7 +845,7 @@ class CodexAdapter:
     def open(self, deadline):
         path, version = find_daemon(self.run, deadline, self.environ)
         self._info = (path, version)
-        daemon = Daemon(path, version, deadline, self.version)
+        daemon = Daemon(path, version, deadline, self.version, self.environ)
         try:
             daemon.connect()
             daemon.initialize()
@@ -1103,9 +1114,6 @@ class CodexAdapter:
         return self.follow_session_name(thread, name) if applied else []
 
     def retire(self, binding, left_at, cause=None):
-        return self._retire(binding, left_at)
-
-    def _retire(self, binding, left_at):
         thread = self.thread_of(binding["session_key"])
         retired = retirement_name(binding["handle"], left_at)
         try:
@@ -1263,7 +1271,7 @@ class CodexAdapter:
             if self.deadline().expired():
                 return
             if binding["provider"] == "codex" and (binding["id"], "retired") not in done:
-                self.store.warnings.extend(self._retire(binding, left_at))
+                self.store.warnings.extend(self.retire(binding, left_at))
         for binding in current.values():
             if self.deadline().expired():
                 return
@@ -1392,7 +1400,7 @@ class CodexAdapter:
                 if not process:
                     continue
                 lines = self.pane_lines(pane, process)
-                timestamps = [instant(line["at"]) for line in lines]
+                timestamps = [datetime.fromisoformat(line["at"]) for line in lines]
                 if len(timestamps) != len(set(timestamps)):
                     return {"suggest": False}
                 previous = next((l for l in lines if not self.line_names(l, thread)), None)
@@ -1460,14 +1468,14 @@ class CodexAdapter:
 
     def current(self, event, proposal):
         """The currency check: no newer record for the thread; the pane's latest line still names it."""
-        thread, at = event["session_id"], instant(event["at"])
+        thread, at = event["session_id"], datetime.fromisoformat(event["at"])
         ties = 0
         for row in self.store.rows("sessions/starts.jsonl", reverse=True):
-            if instant(row["at"]) < at - timedelta(seconds=3):
+            if datetime.fromisoformat(row["at"]) < at - timedelta(seconds=3):
                 break
             if row.get("provider") != "codex" or row.get("session_id") != thread or row.get("source") in {"subagent", "cwd", "prompt"}:
                 continue
-            stamp = instant(row["at"])
+            stamp = datetime.fromisoformat(row["at"])
             if stamp > at:
                 return False
             if stamp == at:
@@ -1479,18 +1487,18 @@ class CodexAdapter:
         for row in self.terminal_rows(reverse=True):
             if self.deadline().expired():
                 raise TimeoutError("terminal currency deadline reached")
-            stamp = instant(row["at"])
+            stamp = datetime.fromisoformat(row["at"])
             # Append order can differ by at most one hook budget. Once a
             # matching latest answer is older than that window, it is final.
             if any(self.line_names(r, thread) and counts[p] == 1 and
-                   stamp < instant(r["at"]) - timedelta(seconds=3) for p, r in newest.items()):
+                   stamp < datetime.fromisoformat(r["at"]) - timedelta(seconds=3) for p, r in newest.items()):
                 return True
             pane = row.get("pane")
             evidence |= self.line_names(row, thread)
             previous = newest.get(pane)
-            if previous is None or stamp > instant(previous["at"]):
+            if previous is None or stamp > datetime.fromisoformat(previous["at"]):
                 newest[pane], counts[pane] = row, 1
-            elif stamp == instant(previous["at"]):
+            elif stamp == datetime.fromisoformat(previous["at"]):
                 counts[pane] += 1
         if not evidence:
             return True  # A lineage move without pane evidence uses the binding guard.

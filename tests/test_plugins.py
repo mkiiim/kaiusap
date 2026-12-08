@@ -7,6 +7,10 @@ import tomllib
 
 import pytest
 
+from kaiusap import system
+from skips import posix_launcher  # noqa: E402
+from fake_program import fake_program  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN_FILES = [
     "plugins/claude/.claude-plugin/plugin.json", "plugins/claude/.mcp.json", "plugins/claude/hooks/hooks.json",
@@ -96,6 +100,11 @@ def test_plugin_files_register_the_hook_and_mcp_commands():
     assert set(json.loads((REPO / "plugins/codex/hooks/hooks.json").read_text())["hooks"]) == {"SessionStart", "UserPromptSubmit", "SubagentStart"}
 
 
+def test_no_plugin_holds_a_batch_file():
+    """cmd reads the caller's whole line before a batch file's own, so text in an argument could run as a command."""
+    assert not [path for path in (REPO / "plugins").rglob("*") if path.suffix.lower() in {".cmd", ".bat"}]
+
+
 # ----- the plugin's launcher -------------------------------------------------
 
 LAUNCHERS = ["plugins/claude/bin/kaiusap", "plugins/codex/bin/kaiusap"]
@@ -106,17 +115,14 @@ ARGS = ["hook", "claude", "a b", "", "*", "$HOME"]
 def test_launchers_are_identical_and_executable():
     first, second = ((REPO / path).read_bytes() for path in LAUNCHERS)
     assert first == second and first.startswith(b"#!/bin/sh\n")
-    for path in LAUNCHERS:
-        assert os.stat(REPO / path).st_mode & 0o777 == 0o755, path
+    for path in LAUNCHERS:  # Windows keeps no POSIX permission bits
+        assert system.WINDOWS or os.stat(REPO / path).st_mode & 0o777 == 0o755, path
 
 
 def fake(folder, name="kaiusap"):
     """An executable that prints its pid, its own path and each argument, each NUL-terminated."""
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / name
-    path.write_text('#!/bin/sh\nprintf "%s\\0" "$$" "$0" "$@"\n')
-    path.chmod(0o755)
-    return path
+    return fake_program(folder, name, "import os\nsys.stdout.buffer.write(b''.join(os.fsencode(a) + b'\\0' for a in "
+                                      "[str(os.getpid()), sys.argv[0], *sys.argv[1:]]))")
 
 
 def launch(tmp_path, args=ARGS, path="", **env):
@@ -138,6 +144,7 @@ def ran(result):
     return fields[1], fields[2:]
 
 
+@posix_launcher
 def test_launcher_prefers_kaiusap_bin_then_local_bin_then_path(tmp_path):
     on_path = fake(tmp_path / "path-bin")
     local = fake(tmp_path / "home/.local/bin")
@@ -152,6 +159,7 @@ def test_launcher_prefers_kaiusap_bin_then_local_bin_then_path(tmp_path):
     assert ran(launch(tmp_path, path=path, KAIUSAP_BIN="")) == (str(on_path), ARGS)
 
 
+@posix_launcher
 def test_launcher_skips_itself_and_other_launchers_on_the_path(tmp_path):
     on_path = fake(tmp_path / "path-bin")
     copy = tmp_path / "other-plugin/bin/kaiusap"
@@ -165,6 +173,7 @@ def test_launcher_skips_itself_and_other_launchers_on_the_path(tmp_path):
     assert (code, out, err) == (1, "", MISSING + "\n")
 
 
+@posix_launcher
 def test_launcher_without_the_program(tmp_path):
     _, code, out, err = launch(tmp_path, ["hook", "codex", "SessionStart"], path="/usr/bin:/bin")
     assert (code, err) == (0, "") and out == json.dumps({"systemMessage": MISSING}) + "\n"

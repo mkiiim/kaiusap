@@ -16,7 +16,8 @@ provider author writes. It says how to make the provider's inputs, not what the 
 - `SPAWNED`: `(event, hook input)` for the spawned agent inside the session.
 - With `screen_events`: `SCREENED`, `(event, hook input)` for the spawned agent's acting calls, which a
   screen refuses.
-- `PROGRAMS`: `{name: script}`, the fake programs the hook processes find on PATH (tmux, ps, ...).
+- `PROGRAMS`: `{name: body}`, the fake programs' Python bodies (tests/fake_program.py) the hook processes find on
+  PATH (tmux, ps, ...).
 - With a native part (`adapters/<p>.rs`): `NATIVE`, `(label, event, hook input, programs)` that the native
   part and Python must record byte for byte alike, and `SETTLED`,
   `(event, hook input)` the native part answers alone once Python has settled the session.
@@ -35,15 +36,20 @@ import time
 
 import pytest
 
+from conftest import NATIVE
 from kaiusap.adapters import ADAPTERS, BINDING_REASONS, Identity, Provider, Providers, adapter_class, display_name
 from kaiusap.core import Core
 from kaiusap.errors import Error
-from kaiusap.hooks import dispatch
+from kaiusap.hooks import CONSTANT_BUDGET, dispatch
 from kaiusap.hookstate import HookState
 from kaiusap.model import retirement_name
 from kaiusap.notice import notice
 from kaiusap.setup import Setup
-from kaiusap.store import Store, identifier, instant, now
+from datetime import datetime
+
+from kaiusap.store import Store, identifier, now
+from skips import no_opencode  # noqa: E402
+from fake_program import fake_program  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURES = Path(__file__).resolve().parent / "contract"
@@ -107,7 +113,8 @@ def test_every_registered_provider_has_a_contract_fixture():
     assert not problems, "\n".join(problems)
 
 
-@pytest.fixture(params=sorted(ADAPTERS))
+@pytest.fixture(params=[pytest.param(name, marks=no_opencode) if name.startswith("opencode") else name
+                        for name in sorted(ADAPTERS)])
 def provider(request):
     return request.param
 
@@ -246,7 +253,7 @@ def test_every_hook_event_maps_to_the_base_vocabulary(provider, fixture, world, 
         assert mapped["provider"] == provider and mapped["session_id"] == world.session
         assert mapped["session_key"] == key(provider, world, agent=expected == "subagent")
         assert mapped["cwd"] == payload["cwd"]
-        assert before - 1 <= instant(mapped["at"]).timestamp() <= time.time() + 1
+        assert before - 1 <= datetime.fromisoformat(mapped["at"]).timestamp() <= time.time() + 1
         unidentified = {k: v for k, v in payload.items() if k != "session_id"}
         assert world.adapter.events({**unidentified, "hook_event_name": event}) is None
 
@@ -362,7 +369,7 @@ def test_events_outside_hook_events_are_refused(provider, event, store, monkeypa
     with pytest.raises(ValueError):
         dispatch(provider, event, payload, time.monotonic() + 3)
     from kaiusap.hooks import main
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode())))
     out = io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
     assert main([provider, event]) == 0 and out.getvalue() == ""
@@ -485,7 +492,6 @@ def test_harness_version_is_none_or_a_string_and_none_when_not_live(provider, fi
 def test_activity_is_none_or_a_reading_and_none_when_not_live(provider, fixture, world, store):
     """`activity` is what a live session is doing now, `{state, waiting_on, observed_at}`, or None; never
     raises, and None for a session that isn't live or that the provider has never heard of."""
-    from datetime import datetime
     session = key(provider, world)
     assert world.adapter.activity(session) is None  # nothing is running
     world.reachable()
@@ -499,7 +505,7 @@ def test_activity_is_none_or_a_reading_and_none_when_not_live(provider, fixture,
                                  and set(found["waiting_on"]) <= {"approval", "user_input"}
                                  and bool(found["waiting_on"]) == (found["state"] == "blocked")
                                  and found["observed_at"].endswith("Z")
-                                 and datetime.fromisoformat(found["observed_at"].replace("Z", "+00:00"))), found
+                                 and datetime.fromisoformat(found["observed_at"])), found
     # A fixture whose fake reports a state says which; the others report None until their signal is proven.
     world.adapter.reset()
     found = world.adapter.activity(session)
@@ -528,7 +534,7 @@ def test_mirror_and_retire(provider, fixture, world, store):
     retired = [e["name"] for e in store.events() if e["event"] == "named" and e["kind"] == "retired"]
     assert retired == [retirement_name(HANDLE, left_at)]
     assert re.fullmatch(rf"{HANDLE}~\d{{12}}", retired[0])
-    assert retired[0] == HANDLE + "~" + instant(left_at).astimezone().strftime("%y%m%d%H%M%S")
+    assert retired[0] == HANDLE + "~" + datetime.fromisoformat(left_at).astimezone().strftime("%y%m%d%H%M%S")
 
 
 # ----- follow a start and currency ----------------------------------------------------------------
@@ -589,7 +595,7 @@ def test_the_call_bracket(provider, world):
 
 
 def native_binary():
-    binary = Path(sys.executable).parent / "kaiusap"
+    binary = NATIVE
     assert binary.exists(), "build native/hook.rs into the test environment before running the contract tests"
     return binary
 
@@ -660,8 +666,8 @@ def test_a_registered_provider_without_a_part_runs_on_python_hooks(store, tmp_pa
     assert started and started["event"] == "Begin" and 1.5 < started["left"] <= 2.9, started  # 3 s less the output reserve
     ran.unlink()
     prompt = hook("nopart", "Ask")
-    # 50 ms from the hook's start: Python either runs within what is left of it or stops, logged, before the adapter.
-    assert (prompt and prompt["event"] == "Ask" and prompt["left"] <= .05) or (
+    # The constant hook budget from the hook's start: Python either runs within what is left of it or stops, logged, before the adapter.
+    assert (prompt and prompt["event"] == "Ask" and prompt["left"] <= CONSTANT_BUDGET) or (
         not prompt and "TimeoutError: hook deadline reached" in log.read_text()), (prompt, log.read_text() if log.exists() else "")
     assert "invalid hook arguments" not in (log.read_text() if log.exists() else "")
     ran.unlink(missing_ok=True)
@@ -724,10 +730,7 @@ def write_programs(directory, programs):
         shutil.rmtree(directory)
     directory.mkdir()
     for name, body in programs.items():
-        path = directory / name
-        data = body if isinstance(body, bytes) else ("#!/bin/sh\n" + body + "\n").encode()
-        path.write_bytes(data if data.startswith(b"#!") else b"#!/bin/sh\n" + data)
-        path.chmod(0o700)
+        fake_program(directory, name, body)
 
 
 def sessions(root):

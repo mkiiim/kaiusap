@@ -1,7 +1,6 @@
 """Plain-file storage; locks protect decisions, visibility decides success."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,14 +8,21 @@ import time
 
 from .errors import Error, blocked
 from . import storeformat
+from . import system
 
 
 def now():
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return system.utc_text(system.utcnow(), "microseconds")
 
 
-def instant(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def month(moment):
+    """The month whose events file holds a record of `moment`: `%Y-%m`, in UTC."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m")
+
+
+def stamp(moment):
+    """`moment` as the store's names begin: `%Y%m%dT%H%M%SZ`, in UTC."""
+    return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -26,11 +32,11 @@ def identifier(at=None):
     # os.urandom, not `secrets`: importing secrets (hmac, OpenSSL) costs ~4 ms of
     # a 50 ms hook budget, and every hook write names a temporary file with this.
     # Bytes from 252 up are rejected so each of the 36 characters is equally likely.
-    stamp = instant(at or now()).strftime("%Y%m%dT%H%M%SZ")
+    begun = stamp(datetime.fromisoformat(at or now()))
     chars = []
     while len(chars) < 6:
         chars.extend(ID_ALPHABET[b % 36] for b in os.urandom(8) if b < 252)
-    return stamp + "-" + "".join(chars[:6])
+    return begun + "-" + "".join(chars[:6])
 
 
 def decoded(line):
@@ -72,36 +78,26 @@ class Store:
             self.warnings.extend(notes)
         self._format_seen = seen
 
-    def _sync(self, fd):
-        try:
-            os.fsync(fd)
-        except OSError as exc:
-            self.warn(exc)
-
     def log(self, text):
         """One line in hook-errors.log; logging itself never fails a command."""
         try:
             self._mkdir(self.root)
-            with (self.root / "hook-errors.log").open("a") as stream:
+            with system.stream(self.root / "hook-errors.log", "a") as stream:
                 stream.write(now() + " " + str(text).replace("\n", " ") + "\n")
         except OSError:
             pass
+
+    @property
+    def until(self):
+        """How long a write refused by another program's open file is retried: to the hook's hard limit, or the
+        store's deadline."""
+        return self.hook_budget.hard if self.hook_budget else self.deadline
 
     def warn(self, exc):
         note = "Store write or flush failed after the deciding write: " + str(exc)
         if blocked(exc):
             note += ". Probably blocked by the session's sandbox; use the kaiusap tools instead."
         self.warnings.append(note)
-
-    def _sync_dir(self, path):
-        try:
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                self._sync(fd)
-            finally:
-                os.close(fd)
-        except OSError as exc:
-            self.warn(exc)
 
     def _mkdir(self, path):
         if not path.exists():
@@ -110,7 +106,7 @@ class Store:
                 path.mkdir(mode=0o700)
             except FileExistsError:
                 pass
-            self._sync_dir(path.parent)
+            system.sync_dir(path.parent, self.warn)
 
     @contextmanager
     def locked(self, relative="lock", deadline=None):
@@ -128,14 +124,14 @@ class Store:
         self._mkdir(path.parent)
         while True:
             fresh = not path.exists()
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = system.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | system.BINARY, 0o600)
             try:
                 if deadline is None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    system.lock(fd)
                 else:
                     while True:
                         try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            system.lock(fd, wait=False)
                             break
                         except BlockingIOError:
                             if time.monotonic() >= deadline:
@@ -144,10 +140,10 @@ class Store:
                 if not self._same_file(fd, path):
                     # The file was replaced while this call waited (an adapter's one-time move, under
                     # the same lock): lock the file now at the path, so no line lands in the old one.
-                    os.close(fd)
+                    system.close(fd)
                     continue
             except BaseException:
-                os.close(fd)
+                system.close(fd)
                 raise
             break
         try:
@@ -159,9 +155,9 @@ class Store:
             finally:
                 self.holding.discard(relative)
             if fresh:
-                self._sync_dir(path.parent)
+                system.sync_dir(path.parent, self.warn)
         finally:
-            os.close(fd)
+            system.close(fd)
 
     @staticmethod
     def _same_file(fd, path):
@@ -172,22 +168,14 @@ class Store:
         locked = os.fstat(fd)
         return (here.st_ino, here.st_dev) == (locked.st_ino, locked.st_dev)
 
-    @staticmethod
-    def _write(fd, data):
-        while data:
-            count = os.write(fd, data)
-            if count <= 0:
-                raise OSError("short write made no progress")
-            data = data[count:]
-
     def _append(self, fd, record):
         size = os.lseek(fd, 0, os.SEEK_END)
-        if size and os.pread(fd, 1, size - 1) != b"\n":
-            self._write(fd, b"\n")
-        self._write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode())
+        if size and system.pread(fd, 1, size - 1) != b"\n":
+            system.write_all(fd, b"\n")
+        system.write_all(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode())
         if self.hook_budget and record.get("event") in {"reminded", "named"}:
             self.hook_budget.commit()
-        self._sync(fd)
+        system.sync(fd, self.warn)
 
     def append(self, relative, record, deadline=None):
         with self.locked(relative, deadline) as fd:
@@ -201,14 +189,14 @@ class Store:
         try:
             self.writable()
             from .hookstate import atomic
-            atomic(self.root / "markers/changed", identifier())
+            atomic(self.root / "markers/changed", identifier(), self)
         except OSError as exc:
             self.warn(exc)
             # Source fingerprints also fence a failed marker update.
 
     def rows(self, relative, reverse=False):
         try:
-            stream = (self.root / relative).open("rb")
+            stream = system.stream(self.root / relative, "rb")
         except FileNotFoundError:
             return
         with stream:
@@ -244,37 +232,36 @@ class Store:
         first = None
         for row in rows:
             try:
-                at = instant(row["at"])
+                at = datetime.fromisoformat(row["at"])
             except (KeyError, ValueError, TypeError):
                 continue
-            if process_started_at and at < instant(process_started_at):
+            if process_started_at and at < datetime.fromisoformat(process_started_at):
                 break
             if first is not None and at < first - timedelta(seconds=3):
                 break
             if predicate(row):
                 if first is None:
                     first = at
-                if best is None or at > instant(best["at"]):
+                if best is None or at > datetime.fromisoformat(best["at"]):
                     best = row
         return best
 
     def event(self, event, *, deadline=None, **fields):
         record = {"at": now(), "event": event, **fields}
-        month = instant(record["at"]).astimezone(timezone.utc).strftime("%Y-%m")
-        self.append(f"events/{month}.jsonl", record, deadline)
+        self.append(f"events/{month(datetime.fromisoformat(record['at']))}.jsonl", record, deadline)
         return record
 
     def events(self, since=None):
-        month = instant(since).astimezone(timezone.utc).strftime("%Y-%m") if since else ""
+        first = month(datetime.fromisoformat(since)) if since else ""
         for path in sorted((self.root / "events").glob("????-??.jsonl")):
-            if path.stem >= month:
+            if path.stem >= first:
                 yield from self.rows(path.relative_to(self.root))
 
     def messages(self, since=None):
-        cutoff = instant(since).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ") if since else ""
+        cutoff = stamp(datetime.fromisoformat(since)) if since else ""
         for path in sorted((self.root / "messages").glob("*.json")):
             if not path.name.startswith(".") and path.stem >= cutoff:
-                yield json.loads(path.read_text())
+                yield json.loads(system.read_text(path))
 
     def message(self, given):
         # inbox prints each id in square brackets, and a model often copies them along; an id never holds a bracket
@@ -287,45 +274,29 @@ class Store:
                         "its line in kaiusap inbox, such as 20261029T201500Z-k3f9qa.", 3)
         if len(matches) > 1:
             raise Error("Ambiguous message id: " + ", ".join(sorted(p.stem for p in matches)) + ". Use a longer id.", 2)
-        return json.loads(matches[0].read_text())
+        return json.loads(system.read_text(matches[0]))
 
     def save_message(self, message):
         self.writable()
         directory = self.root / "messages"
         self._mkdir(directory)
+        # Best effort, without waiting: this runs in hooks. One that can't be deleted now goes another time.
         for path in directory.glob(".tmp-*"):
             try:
                 if path.stat().st_mtime < time.time() - 3600:
                     path.unlink()
-            except FileNotFoundError:
+            except OSError:
                 pass
         while True:
-            mid = message["id"]
-            temp = directory / (".tmp-" + mid)
+            data = (json.dumps(message, indent=2, ensure_ascii=False) + "\n").encode()
             try:
-                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                system.write_file(directory / (message["id"] + ".json"), data, mode=0o600, only_new=True,
+                                  warn=self.warn, sync_folder=True)
             except FileExistsError:
                 self._redraw(message)
                 continue
-            try:
-                try:
-                    self._write(fd, (json.dumps(message, indent=2, ensure_ascii=False) + "\n").encode())
-                    self._sync(fd)
-                finally:
-                    os.close(fd)
-                try:
-                    os.link(temp, directory / (mid + ".json"))
-                except FileExistsError:
-                    self._redraw(message)
-                    continue
-                self._sync_dir(directory)
-                self.changed()
-                return
-            finally:
-                try:
-                    temp.unlink()
-                except OSError as exc:
-                    self.warn(exc)
+            self.changed()
+            return
 
     @staticmethod
     def _redraw(message):
@@ -339,12 +310,12 @@ class Store:
         self._mkdir(self.root)
         path = self.root / "paused"
         if paused:
-            fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
-            self._sync(fd)
+            fd = system.open(path, os.O_CREAT | os.O_WRONLY | system.BINARY, 0o600)
+            system.sync(fd, self.warn)
             os.close(fd)
         else:
-            path.unlink(missing_ok=True)
-        self._sync_dir(self.root)
+            system.delete(path, log=self.log, missing_ok=True)  # only the pause commands reach it, never a hook
+        system.sync_dir(self.root, self.warn)
         self.changed()
 
     @property
@@ -357,19 +328,11 @@ class Store:
         return self.root / "sessions" / provider
 
     def write_json(self, path, value):
-        """Replace a small derived file in one write: a temporary file, synced, renamed over it."""
+        """Replace a small derived file in one write (system.write_file)."""
         self.writable()
         self._mkdir(path.parent)
-        temp = path.with_name(".tmp-" + identifier())
-        try:
-            with temp.open("x") as stream:
-                json.dump(value, stream)
-                stream.flush()
-                self._sync(stream.fileno())
-            os.replace(temp, path)
-            self._sync_dir(path.parent)
-        finally:
-            temp.unlink(missing_ok=True)
+        system.write_file(path, json.dumps(value).encode(), self.until, self.log, mode=0o600, warn=self.warn,
+                          sync_folder=True)
 
     def start(self, record, deadline=None, then=None):
         """Append a start (or cwd) record. `then(record)`, when given, runs under the same append lock right

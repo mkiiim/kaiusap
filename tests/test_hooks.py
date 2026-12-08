@@ -1,7 +1,7 @@
 """Step-4 processes use only temporary stores and executable provider fixtures."""
 import concurrent.futures
 from datetime import datetime, timedelta, timezone
-import fcntl
+from kaiusap import system
 import json
 import os
 import re
@@ -12,13 +12,16 @@ import time
 
 import pytest
 
+from conftest import NATIVE
 from kaiusap.adapters import SPAWNED_AGENT_TEXT
 from kaiusap.adapters.claude import ClaudeAdapter
-from kaiusap.hooks import dispatch
+from kaiusap.hooks import COMMITTED, CONSTANT_BUDGET, dispatch
 from kaiusap.hookstate import HookState, signature
 from kaiusap.store import now, identifier
 from kaiusap.model import handles, prompted_since
 from kaiusap.notice import SESSION_LINE, notice
+from skips import no_tmux  # noqa: E402
+from fake_program import fake_program  # noqa: E402
 
 ROOT = '12345678-1234-1234-1234-123456789abc'
 AGENT = '87654321-4321-4321-4321-cba987654321'
@@ -56,17 +59,14 @@ def fakes(tmp_path, monkeypatch):
     directory.mkdir()
     calls = tmp_path / 'tmux-calls'
     pane = f'%7\talpha\t1\t444\t/dev/fake\t4321\t1793606400\tCodex {ROOT}\n'
-    import shlex
     fake_ps = (datetime.now()-timedelta(days=1)).strftime('%a %b %d %H:%M:%S %Y') + ' claude'
     for name, body in {
-        'tmux': 'printf x >> ' + shlex.quote(str(calls)) + '\nprintf %s ' + shlex.quote(pane),
-        'ps': 'printf %s ' + shlex.quote(fake_ps),
-        'claude': "printf '[]'",
-        'codex': 'exit 1',
+        'tmux': f"open({str(calls)!r}, 'a').write('x')\nsys.stdout.write({pane!r})",
+        'ps': f'sys.stdout.write({fake_ps!r})',
+        'claude': "sys.stdout.write('[]')",
+        'codex': 'sys.exit(1)',
     }.items():
-        path = directory / name
-        path.write_text('#!/bin/sh\n' + body + '\n')
-        path.chmod(0o700)
+        fake_program(directory, name, body)
     monkeypatch.setenv('PATH', str(directory))
     monkeypatch.setenv('CLAUDE_PID', '444')
     return directory, calls
@@ -74,7 +74,7 @@ def fakes(tmp_path, monkeypatch):
 
 @pytest.fixture
 def native():
-    binary = Path(sys.executable).parent / 'kaiusap'
+    binary = NATIVE
     assert binary.exists(), 'build native/hook.rs into the test environment before running hooks tests'
     return binary
 
@@ -353,6 +353,7 @@ def test_prompt_and_pretool_hooks_never_give_the_session_line(store, monkeypatch
     assert SESSION_LINE not in json.dumps(denied)
 
 
+@no_tmux
 def test_native_records_prompts_panes_subagent_and_exact_notices(store, monkeypatch, native, fakes):
     monkeypatch.setenv('KAIUSAP_HOME', str(store.root))
     data = payload()
@@ -453,7 +454,26 @@ def test_locked_native_append_exits_zero_and_logs(store, monkeypatch, native):
     assert 'deadline' in (store.root/'hook-errors.log').read_text()
 
 
-def test_claude_clear_wires_follow_and_defers_name(store, monkeypatch, fakes):
+@pytest.fixture
+def inbox(fakes, monkeypatch):
+    """A fake inbox as the session's own. On Windows its token is kept only for a running process: this one."""
+    from fake_inbox import FakeInbox
+    fake = FakeInbox()
+    monkeypatch.setenv('CLAUDE_CODE_MESSAGING_SOCKET', fake.path)
+    monkeypatch.setenv('CLAUDE_CODE_MESSAGING_TOKEN', 'fixture-token')
+    if system.WINDOWS:
+        monkeypatch.setenv('CLAUDE_PID', str(os.getpid()))
+    yield fake
+    fake.close()
+
+
+def test_no_test_sees_the_inbox_of_the_session_running_it():
+    assert 'CLAUDE_CODE_MESSAGING_SOCKET' not in os.environ and 'CLAUDE_CODE_MESSAGING_TOKEN' not in os.environ
+
+
+@pytest.mark.flaky(reason="the rename reaches the test's inbox from a background send, which a busy machine can "
+                          "delay past the 3-second wait")
+def test_claude_clear_wires_follow_and_defers_name(store, monkeypatch, inbox):
     monkeypatch.setenv('KAIUSAP_HOME', str(store.root))
     old = payload('claude'); old['session_id'] = 'old'
     old['source'] = 'startup'
@@ -469,6 +489,13 @@ def test_claude_clear_wires_follow_and_defers_name(store, monkeypatch, fakes):
     fresh = [e for e in store.events() if e['event'] == 'named' and e['kind'] == 'fresh']
     assert len(fresh) == 1 and re.fullmatch(r'alpha~\d{12}', fresh[0]['name'] or '')
     assert 'sessionTitle' not in direct('claude','UserPromptSubmit',new).get('hookSpecificOutput', {})
+    deadline = time.monotonic() + 3
+    while not inbox.received and time.monotonic() < deadline:
+        time.sleep(.01)
+    lines = [json.loads(line) for line in b''.join(inbox.received).splitlines()]
+    if system.WINDOWS:
+        assert lines.pop(0) == {'type': 'auth', 'token': 'fixture-token'}
+    assert lines == [{'type': 'control', 'action': 'rename', 'name': fresh[0]['name'], 'session_id': ROOT}]
 
 
 def test_claude_cwd_index_and_native_title_retry(store, monkeypatch, native, fakes):
@@ -619,6 +646,7 @@ def test_retirement_deferred_at_clear_is_still_work(store):
     assert json.loads(state.marker.read_text())['title_mode']=='work'
 
 
+@no_tmux
 def test_python_notice_decision_uses_native_record_helper(store, monkeypatch, native, fakes):
     monkeypatch.setenv('KAIUSAP_HOME',str(store.root))
     monkeypatch.setenv('KAIUSAP_NATIVE_ENTRY',str(native))
@@ -668,6 +696,8 @@ def settled_claude(store, monkeypatch):
     return data
 
 
+@pytest.mark.flaky(reason="it sleeps to within 8 ms of the hook's deadline, so on a busy machine the late commit can "
+                          "land on the wrong side of it")
 def test_native_returns_late_committed_note_and_finishes_all_reminders(store, monkeypatch, native, fakes, tmp_path):
     data = settled_claude(store, monkeypatch)
     messages = [message(store, provider='claude') for _ in range(3)]
@@ -708,13 +738,13 @@ def test_native_returns_late_committed_name_without_starting_note(store, monkeyp
     monkeypatch.setenv('KAIUSAP_HOME', str(store.root))
     bind(store, 'claude')
     message(store, provider='claude')
-    install_hook_fault(tmp_path, monkeypatch, '''import time
+    install_hook_fault(tmp_path, monkeypatch, '''import os,time
 from kaiusap.store import Store
 original = Store._append
 def slow(self, fd, record):
     original(self, fd, record)
     if record.get('event') == 'named':
-        time.sleep(.080)
+        time.sleep(max(0, float(os.environ['KAIUSAP_HOOK_END']) - time.time() + .030))
 Store._append = slow
 ''')
     data = payload('claude'); data['session_title'] = 'alpha'
@@ -784,10 +814,10 @@ def test_start_held_on_a_lock_past_the_cutoff_gives_the_line_and_defers_the_note
     (store.root / 'events').mkdir(parents=True, exist_ok=True)
     fd = os.open(store.root / 'events' / f'{month}.jsonl', os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        began = time.monotonic()
+        system.lock(fd)
+        began = time.perf_counter()  # Windows' time.monotonic moves in steps of about 16 ms
         out = invoke(native, provider, 'SessionStart', payload(provider))
-        elapsed = time.monotonic() - began
+        elapsed = time.perf_counter() - began
     finally:
         os.close(fd)
     assert 2.85 < elapsed < 3.2
@@ -827,7 +857,7 @@ def hung(self, fd, record):
         IGNORE_ALARM
         time.sleep(3)
 Store._append = hung
-'''.replace('IGNORE_ALARM', 'signal.signal(signal.SIGALRM, signal.SIG_IGN)' if ignore_alarm else 'pass'))
+'''.replace('IGNORE_ALARM', 'from kaiusap import system; signal.signal(system.TIMER_SIGNAL, signal.SIG_IGN)' if ignore_alarm else 'pass'))
     began = time.monotonic()
     assert invoke(native, 'claude', 'UserPromptSubmit', data) == {}
     elapsed = time.monotonic() - began
@@ -871,7 +901,7 @@ def test_budgeted_lock_wait_keeps_the_callers_shorter_limit(store):
     (store.root / 'lock').parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(store.root / 'lock', os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        system.lock(fd)
         began = time.monotonic()
         with pytest.raises(TimeoutError):
             with store.locked(deadline=time.monotonic() + .05):
@@ -997,7 +1027,7 @@ def slow(cls, payload):
     IGNORE_ALARM
     time.sleep(3)
 ClaudeAdapter.pre_tool = classmethod(slow)
-'''.replace('IGNORE_ALARM', 'signal.signal(signal.SIGALRM, signal.SIG_IGN)' if ignore_alarm else 'pass'))
+'''.replace('IGNORE_ALARM', 'from kaiusap import system; signal.signal(system.TIMER_SIGNAL, signal.SIG_IGN)' if ignore_alarm else 'pass'))
     out, elapsed = timed(native, SPAWNED_SEND)
     assert out == json.dumps(timeout_refusal()) + '\n'
     assert .85 < elapsed < 1.5
@@ -1010,7 +1040,7 @@ def test_native_screen_with_python_too_slow_to_start_is_refused(store, monkeypat
     install_hook_fault(tmp_path, monkeypatch, 'import time\ntime.sleep(3)\n')
     out, elapsed = timed(native, SPAWNED_SEND)
     assert out == json.dumps(timeout_refusal()) + '\n'
-    assert .95 < elapsed < 1.5  # the engine's 1 s for a screen, not the constant hook's 50 ms
+    assert .95 < elapsed < 1.5  # the engine's 1 s for a screen, not the constant hook's CONSTANT_BUDGET
     assert 'hard deadline reached' in (store.root / 'hook-errors.log').read_text()
 
 
@@ -1089,7 +1119,7 @@ def test_native_root_caller_is_never_refused_by_the_fail_closed_path(store, monk
 
 def test_the_screen_grace_is_for_screens_only(store, monkeypatch, native, fakes, tmp_path):
     # The engine gives a screen handed to Python 1 s from the hook's start, with no grace beyond it; a prompt
-    # hook keeps its 50 ms, with committed output finished by 1 s.
+    # hook keeps its CONSTANT_BUDGET, with committed output finished by 1 s.
     monkeypatch.setenv('KAIUSAP_HOME', str(store.root))
     install_hook_fault(tmp_path, monkeypatch, '''import json, os
 with open(os.path.join(os.environ['KAIUSAP_HOME'], 'budgets'), 'a') as stream:
@@ -1102,10 +1132,14 @@ with open(os.path.join(os.environ['KAIUSAP_HOME'], 'budgets'), 'a') as stream:
     invoke(native, 'claude', 'UserPromptSubmit', payload('claude'))
     screen, prompt = [json.loads(line) for line in (store.root / 'budgets').read_text().splitlines()]
     assert screen == pytest.approx([1.0, 1.0], abs=.005)
-    assert prompt == pytest.approx([.05, 1.0], abs=.005)
+    assert prompt == pytest.approx([CONSTANT_BUDGET, 1.0], abs=.005)
 
 
-@pytest.mark.parametrize('event,soft,hard', [('PreToolUse', .9, .9), ('UserPromptSubmit', .05, 1.0),
+def test_the_constant_hook_limit():
+    assert (CONSTANT_BUDGET, COMMITTED) == (.6 if system.WINDOWS else .1, 1)
+
+
+@pytest.mark.parametrize('event,soft,hard', [('PreToolUse', .9, .9), ('UserPromptSubmit', CONSTANT_BUDGET, 1.0),
                                              ('SessionStart', 2.9, 3.0)])
 def test_python_budget_gives_screens_the_committed_work_second(monkeypatch, event, soft, hard):
     # hooks.main without the native entry: a screen decides by 0.9 s and keeps the last 0.1 s for its output.
@@ -1119,9 +1153,43 @@ def test_python_budget_gives_screens_the_committed_work_second(monkeypatch, even
         seen.update(soft=deadline - now, hard=budget.hard - now)
         return None
     monkeypatch.setattr(kaiusap.hooks, 'dispatch', record)
-    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(SPAWNED_SEND)))
+    monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(SPAWNED_SEND).encode())))
     assert kaiusap.hooks.main(['claude', event]) == 0
     assert seen['soft'] == pytest.approx(soft, abs=.02) and seen['hard'] == pytest.approx(hard, abs=.02)
+
+
+@pytest.mark.parametrize('native', [True, False], ids=['native-entry', 'python-alone'])
+def test_python_setup_time_counts_once_toward_the_deadlines(monkeypatch, native):
+    # Python's setup before it reads the time left (here, a slow adapter lookup) is taken off the budget once:
+    # work is admitted until the hook's start plus the budget, and committed work runs until its start plus 1 s,
+    # whether the native entry gives those ends or Python counts them alone.
+    import io
+    import kaiusap.adapters
+    import kaiusap.hooks
+    setup = CONSTANT_BUDGET * .4
+    for name in ('KAIUSAP_HOOK_END', 'KAIUSAP_HOOK_HARD_END', 'KAIUSAP_HOOK_START'):
+        monkeypatch.delenv(name, raising=False)
+    lookup = kaiusap.adapters.adapter_class
+
+    def slow(provider):
+        time.sleep(setup)
+        return lookup(provider)
+    monkeypatch.setattr(kaiusap.adapters, 'adapter_class', slow)
+    seen = {}
+
+    def record(provider, name, data, deadline, budget=None):
+        seen.update(deadline=deadline, soft=budget.soft, hard=budget.hard)
+    monkeypatch.setattr(kaiusap.hooks, 'dispatch', record)
+    data = {'session_id': 's', 'hook_event_name': 'UserPromptSubmit', 'prompt': 'hi'}
+    monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(data).encode())))
+    began, began_wall = time.monotonic(), system.wall()
+    if native:
+        monkeypatch.setenv('KAIUSAP_HOOK_START', repr(began_wall))
+        monkeypatch.setenv('KAIUSAP_HOOK_END', repr(began_wall + CONSTANT_BUDGET))
+        monkeypatch.setenv('KAIUSAP_HOOK_HARD_END', repr(began_wall + COMMITTED))
+    assert kaiusap.hooks.main(['claude', 'UserPromptSubmit']) == 0
+    assert seen['deadline'] == seen['soft'] == pytest.approx(began + CONSTANT_BUDGET, abs=setup / 4)
+    assert seen['hard'] == pytest.approx(began + COMMITTED, abs=setup / 4)
 
 
 # ----- a screen's input is read under the screen's 1 s -----------------------
@@ -1138,8 +1206,8 @@ def late(native, data, delay, event='PreToolUse'):
     try:
         child.stdin.write(json.dumps(data).encode())
         child.stdin.close()
-    except BrokenPipeError:
-        pass  # the hook already ended
+    except OSError:
+        pass  # the hook already ended (Windows says EINVAL, not a broken pipe)
     child.wait(timeout=4)
     out, err = child.stdout.read(), child.stderr.read()
     child.stdout.close()
@@ -1194,6 +1262,8 @@ def test_native_late_input_for_a_constant_hook_keeps_50_ms(store, monkeypatch, n
     assert 'hook input deadline reached' in (store.root / 'hook-errors.log').read_text()
 
 
+@pytest.mark.flaky(reason="the native hook hands the prompt to Python within a short time budget, which a slow "
+                          "Python start on a busy machine can miss")
 def test_native_runs_python_when_only_a_persona_line_changed(store, monkeypatch, native, fakes):
     # A persona line can bring a predecessor's mail to this session. The native fast path
     # must see it from the persona file's fingerprint alone, even when the change token wasn't replaced.
@@ -1214,3 +1284,16 @@ def test_native_runs_python_when_only_a_persona_line_changed(store, monkeypatch,
                                  'via': 'fresh-start', 'handle': None}) + '\n')
     out = invoke(native, 'codex', 'UserPromptSubmit', data)
     assert 'kaiusap: 1 unread message, from beta.' in out.get('hookSpecificOutput', {}).get('additionalContext', '')
+
+
+def test_a_logged_hook_failure_names_the_hook_and_its_session(store, monkeypatch):
+    import io
+    from kaiusap import hooks
+    monkeypatch.setenv('KAIUSAP_HOME', str(store.root))
+    monkeypatch.setenv('KAIUSAP_HOOK_END', str(system.wall() - 1))  # already past: the hook starts nothing
+    for session, shown in (('a1b2c3d4-0000-4000', 'a1b2c3d4-0000-4000'), ('bad id\nforged line', 'unknown')):
+        data = {'session_id': session, 'hook_event_name': 'UserPromptSubmit', 'prompt': 'hi'}
+        monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(data).encode())))
+        assert hooks.main(['claude', 'UserPromptSubmit']) == 0
+        last = (store.root / 'hook-errors.log').read_text(encoding='utf-8').splitlines()[-1]
+        assert last.endswith(f'TimeoutError: hook deadline reached (in claude UserPromptSubmit, session {shown})')

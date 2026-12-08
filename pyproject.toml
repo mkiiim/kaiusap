@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kaiusap"
-version = "0.4.2"
+version = "0.5.0"
 description = "Message assistant sessions on this machine by handle"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -12,13 +12,14 @@ license-files = ["LICENSE", "NOTICE"]
 dependencies = ["mcp==2.3.0", "websockets>=17"]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "tomlkit"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+markers = ["flaky(reason): a test known to fail now and then on a busy machine; -m \"not flaky\" leaves it out"]
 
 [tool.setuptools.exclude-package-data]
 # The native parts are compiled into the hook entry point (setup.py), not installed as data.

@@ -8,6 +8,8 @@ import shutil
 import sys
 import tomllib
 import types
+from kaiusap import system
+from fake_program import fake_program  # noqa: E402
 
 # ----- installer.edits, by its contract ----------------------------------------------------------------------
 
@@ -189,6 +191,10 @@ class Machine:
     """A temp HOME with fake provider commands. `run` is the installer's runner; every call is recorded."""
 
     def __init__(self, tmp_path, claude="2.1.323", codex=True, opencode=None, daemon=True, version="0.1.0"):
+        if system.WINDOWS and type(self) is Machine:
+            import pytest
+            pytest.skip("the macOS and Linux install, whose texts show its paths the macOS and Linux way; "
+                        "the Windows install is tested through WindowsMachine")
         self.tmp = tmp_path
         self.home = tmp_path / "home"
         self.home.mkdir(exist_ok=True)
@@ -239,10 +245,7 @@ class Machine:
         (root / "pyproject.toml").write_text(f'[project]\nname = "kaiusap"\nversion = "{version}"\n')
 
     def tool(self, name):
-        path = self.bin / name
-        path.write_text("#!/bin/sh\nexit 99\n")  # never run: the runner answers for it
-        path.chmod(0o755)
-        return path
+        return fake_program(self.bin, name, "sys.exit(99)")  # never run: the runner answers for it
 
     # ----- the context ----------------------------------------------------------------------------------
 
@@ -262,7 +265,8 @@ class Machine:
                 raise EOFError
             return self.ask_answers.pop(0)
 
-        self.ctx = Context(environ=self.environ, run=self.run, ask=ask, write=self.output.append,
+        # The fake machine is macOS's or Linux's on every system; the Windows flow has tests of its own.
+        self.ctx = Context(environ=self.environ, run=self.run, ask=ask, write=self.output.append, windows=False,
                            interactive=interactive, repo=self.repo, now=lambda: datetime(2026, 11, 13, 16, 17, 0),
                            python_version=(3, 14, 0))
         return self.ctx
@@ -337,6 +341,11 @@ class Machine:
         cache = self.home / ".codex" / "plugins" / "cache" / "kaiusap" / "kaiusap" / version
         shutil.rmtree(cache, ignore_errors=True)
         shutil.copytree(source or self.repo / "plugins" / "codex", cache)
+
+    def codex_has_plugin(self):
+        """Whether Codex has kaiusap's plugin: its config.toml entry or its copy."""
+        data = tomllib.loads(self.codex_config.read_text()) if self.codex_config.exists() else {}
+        return "kaiusap@kaiusap" in data.get("plugins", {}) or (self.home / ".codex/plugins/cache/kaiusap").exists()
 
     # ----- the runner -------------------------------------------------------------------------------------
 
@@ -449,8 +458,7 @@ class Machine:
         if args[:3] == ["tool", "install", "--reinstall"]:
             source = args[3]
             commit = self.trees.get(source, self.commit)
-            self.kaiusap_bin.parent.mkdir(parents=True, exist_ok=True)
-            self.kaiusap_bin.write_text("#!/bin/sh\nexit 99\n")
+            fake_program(self.kaiusap_bin.parent, self.kaiusap_bin.name, "sys.exit(99)")
             self.installed = {"version": self.versions[commit], "commit": commit, "dirty": False}
             return 0, ""
         if args == ["tool", "uninstall", "kaiusap"]:

@@ -13,7 +13,8 @@ import shlex
 import time
 
 from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tmux
-from .daemon import run_command
+from .. import system
+from ..system import run_command
 from .terminal import TerminalProcesses
 from .shell import bash_verbs
 from ..errors import Error
@@ -95,16 +96,11 @@ def default_title(title):
     return not isinstance(title, str) or not title or bool(DEFAULT_TITLE.match(title))
 
 
-def parse_version(text):
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
-    return tuple(int(part) for part in match.groups()) if match else None
-
-
 def iso_ms(value):
     """An OpenCode message time (milliseconds since the epoch) as the store's UTC instant, or None."""
     if type(value) not in (int, float) or value <= 0:
         return None
-    return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return system.utc_text(datetime.fromtimestamp(value / 1000, timezone.utc), "milliseconds")
 
 
 class OpenCodeAdapter(TerminalProcesses):
@@ -159,7 +155,6 @@ class OpenCodeAdapter(TerminalProcesses):
     def setup_plugin(setup, config_dir):
         """Done when plugin/kaiusap.ts or plugins/kaiusap.ts holds the installed package's plugin module."""
         from pathlib import Path
-        from ..setup import short
         try:
             wanted = (Path(setup.repo) / "plugins/opencode/kaiusap.ts").read_bytes()
         except (OSError, TypeError, ValueError):
@@ -173,29 +168,31 @@ class OpenCodeAdapter(TerminalProcesses):
             except OSError:
                 continue
             if found == wanted or (wanted is None and b'"kaiusap", "hook", "opencode"' in found):
-                return setup.item("OpenCode plugin", True, f"kaiusap.ts is loaded from {short(path.parent)}", note=PLUGIN_NOTE)
-            return setup.item("OpenCode plugin", False, f"{short(path)} isn't this kaiusap's plugin", command, PLUGIN_NOTE)
-        return setup.item("OpenCode plugin", False, f"no kaiusap.ts in {short(config_dir / 'plugin')}", command, PLUGIN_NOTE)
+                return setup.item("OpenCode plugin", True,
+                                  f"kaiusap.ts is loaded from {system.short(path.parent, setup.home)}",
+                                  note=PLUGIN_NOTE)
+            return setup.item("OpenCode plugin", False, f"{system.short(path, setup.home)} isn't this kaiusap's plugin",
+                              command, PLUGIN_NOTE)
+        return setup.item("OpenCode plugin", False,
+                          f"no kaiusap.ts in {system.short(config_dir / 'plugin', setup.home)}", command, PLUGIN_NOTE)
 
     @staticmethod
     def setup_mcp(setup, config_dir):
         """Done when opencode.json or opencode.jsonc has mcp.kaiusap, local, running `kaiusap mcp opencode`, not disabled."""
-        from ..setup import short
-        from .opencode_choice import strip_jsonc
-        name = "kaiusap's MCP server in OpenCode's config"
+        from .opencode_choice import MCP_ITEM as name, strip_jsonc
         found = []
         for file in ("opencode.json", "opencode.jsonc"):
             path = config_dir / file
             try:
-                text = path.read_text()
+                text = path.read_text(encoding="utf-8")
             except FileNotFoundError:
                 continue
             except OSError:
-                return setup.item(name, False, f"{short(path)} couldn't be read", MCP_ENTRY)
+                return setup.item(name, False, f"{system.short(path, setup.home)} couldn't be read", MCP_ENTRY)
             try:
                 config = json.loads(strip_jsonc(text))
             except ValueError:
-                return setup.item(name, False, f"{short(path)} couldn't be read", MCP_ENTRY)
+                return setup.item(name, False, f"{system.short(path, setup.home)} couldn't be read", MCP_ENTRY)
             found.append((path, config if isinstance(config, dict) else {}))
         for path, config in found:
             mcp = config.get("mcp") if isinstance(config.get("mcp"), dict) else {}
@@ -204,11 +201,15 @@ class OpenCodeAdapter(TerminalProcesses):
                 continue
             from .opencode_choice import runs_kaiusap_mcp  # by name or by full path
             if entry.get("type") != "local" or not runs_kaiusap_mcp(entry.get("command"), PROVIDER):
-                return setup.item(name, False, f"mcp.kaiusap in {short(path)} doesn't run kaiusap mcp opencode", MCP_ENTRY)
+                return setup.item(name, False,
+                                  f"mcp.kaiusap in {system.short(path, setup.home)} doesn't run kaiusap mcp opencode",
+                                  MCP_ENTRY)
             if entry.get("enabled") is False:
-                return setup.item(name, False, f"mcp.kaiusap is disabled in {short(path)} (enabled: false)", MCP_ENTRY)
-            return setup.item(name, True, f"mcp.kaiusap in {short(path)}")
-        where = short(found[0][0]) if found else short(config_dir / "opencode.json")
+                return setup.item(name, False,
+                                  f"mcp.kaiusap is disabled in {system.short(path, setup.home)} (enabled: false)",
+                                  MCP_ENTRY)
+            return setup.item(name, True, f"mcp.kaiusap in {system.short(path, setup.home)}")
+        where = system.short(found[0][0] if found else config_dir / "opencode.json", setup.home)
         return setup.item(name, False, f"no mcp.kaiusap in {where}; add under \"mcp\"", MCP_ENTRY)
 
     @staticmethod
@@ -825,7 +826,6 @@ class OpenCodeAdapter(TerminalProcesses):
     # ----- list and where ---------------------------------------------------
 
     def where(self, session_key):
-        import shlex
         from pathlib import Path
         from ..model import last_directory
         session = root_of(session_key)
@@ -958,7 +958,6 @@ class OpenCodeAdapter(TerminalProcesses):
         """The predecessor is the root in `prompted_roots` with the newest prompt record of this
         process's (its `pid`, at least 1 s after the process started)."""
         from ..model import handles, held
-        from ..store import instant
         pid, started = event.get("pid"), event.get("process_started_at")
         if not pid or not started:
             return None
@@ -966,13 +965,13 @@ class OpenCodeAdapter(TerminalProcesses):
         roots.discard(None)
         if not roots:
             return None
-        floor = instant(started) + PROMPT_SLACK
+        floor = datetime.fromisoformat(started) + PROMPT_SLACK
         # Append order can differ from `at` order by a hook's budget: the scan goes 3 s past the floor,
         # and past the first match, keeping the greatest `at`.
         predecessor, best, stop = None, None, floor - timedelta(seconds=3)
         for row in self.store.rows(PROMPTS, reverse=True):
             try:
-                at = instant(row["at"])
+                at = datetime.fromisoformat(row["at"])
             except (KeyError, ValueError, TypeError):
                 continue
             if at < stop:
