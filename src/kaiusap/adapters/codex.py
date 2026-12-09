@@ -80,7 +80,7 @@ REASONS = {
     "detached": "the session is in a detached tmux session and wake_detached is off",
     "daemon_not_found": "the Codex daemon couldn't be found",
     "protocol_unrecognised": "the Codex daemon's protocol wasn't recognised",
-    "thread_not_loaded": "the thread isn't loaded in the Codex daemon",
+    "thread_not_loaded": "the session isn't loaded in Codex's daemon",
     "sandboxed": "the socket connection was refused with a permission error, probably by the session's sandbox; use the kaiusap tools instead",
     "timeout": "a time limit was reached before the notice was sent",
     "no_confirmation": "no confirmation after the notice was sent",
@@ -91,7 +91,7 @@ FIXES = {
     "detached": "attach it, or set wake_detached true",
     "daemon_not_found": "start a Codex terminal that uses the daemon",
     "protocol_unrecognised": "check codex app-server daemon version against this kaiusap",
-    "thread_not_loaded": "resume the thread in a Codex that uses the daemon",
+    "thread_not_loaded": "resume the session in a Codex that uses the daemon",
     "timeout": "try again",
     "sandboxed": "use the kaiusap tools instead",
 }
@@ -180,8 +180,9 @@ def merged_lines(old, new):
 
 
 # `sessions`' warnings for a resume that may not be the only terminal on the thread (added 2026-11-10 18:09 EST).
-JOIN_NOTE = "Still open elsewhere: this joins the same thread as a second terminal, not a copy."
-UNKNOWN_NOTE = "kaiusap can't tell whether this thread is open somewhere: this could start a second copy."
+JOIN_NOTE = "Still open elsewhere: this attaches a second terminal to the same session, in the same process."
+UNKNOWN_NOTE = ("kaiusap can't tell whether this session is open somewhere: "
+                "this could open the same session in a second process.")
 
 class Pane:
     def __init__(self, fields):
@@ -219,7 +220,6 @@ def plugin_entry(config):
 class CodexAdapter:
     delivers = True
     harness_maker = "openai"  # `sessions`
-    session_noun = "thread"
     shown_stays = True  # a hook's systemMessage is a line in the thread's history
     provider = "codex"
     session_variable = "CODEX_THREAD_ID"
@@ -444,7 +444,7 @@ class CodexAdapter:
         try:
             root = self.root_of(thread)
         except (DaemonError, RpcError) as exc:
-            reason = f"no start record for thread {thread} and " + (
+            reason = f"no start record for session {thread} and " + (
                 f"the Codex daemon couldn't be asked: {exc.detail}" if isinstance(exc, DaemonError) else f"thread/read failed: {exc.message}")
             return Identity("codex", thread, None, cwd, "unknown", reason=reason)
         finally:
@@ -570,7 +570,7 @@ class CodexAdapter:
             self.daemon().set_name(thread, name)
         except DaemonError as exc:
             self.fresh_named(event["session_key"], handle, name, False)
-            return [f"The Codex thread wasn't renamed {name} ({REASONS[exc.code]}); it will be at the next kaiusap call that reaches the daemon."]
+            return [f"The Codex session wasn't renamed {name} ({REASONS[exc.code]}); it will be at the next kaiusap call that reaches the daemon."]
         except RpcError as exc:
             self.store.log(f"thread/name/set for {thread} failed: {exc.message}")
             return []
@@ -986,7 +986,7 @@ class CodexAdapter:
         except DaemonError as exc:
             if daemon.usable():
                 return None
-            raise DaemonError(exc.code, "the connection broke reading the thread's status: " + exc.detail) from None
+            raise DaemonError(exc.code, "the connection broke reading the session's status: " + exc.detail) from None
         info = result.get("thread") if isinstance(result, dict) else None
         status = info.get("status") if isinstance(info, dict) else None
         if not isinstance(status, dict) or status.get("type") != "active" or not isinstance(status.get("activeFlags"), list):
@@ -1054,7 +1054,7 @@ class CodexAdapter:
         row["command"] = f"cd {shlex.quote(cwd)} && codex resume {shlex.quote(thread)}" if cwd else f"codex resume {shlex.quote(thread)}"
         notes = [warning] if warning else []
         if not cwd:
-            notes.append("(run it in the thread's directory)")
+            notes.append("(run it in the session's directory)")
         row["note"] = " ".join(notes) or None
         return row
 
@@ -1106,7 +1106,7 @@ class CodexAdapter:
             else:
                 name = current
         except DaemonError as exc:
-            return [f"The Codex thread name wasn't set ({REASONS[exc.code]}); it will be at the next kaiusap call that reaches the daemon."]
+            return [f"The Codex session's name wasn't set ({REASONS[exc.code]}); it will be at the next kaiusap call that reaches the daemon."]
         except RpcError as exc:
             name, applied = None, False
             self.store.log(f"thread/name/set for {thread} failed: {exc.message}")
@@ -1125,7 +1125,7 @@ class CodexAdapter:
             else:
                 name = None
         except DaemonError as exc:
-            return [f"The Codex thread wasn't renamed {retired} ({REASONS[exc.code]}); it will be at the next kaiusap call that reaches the daemon."]
+            return [f"The Codex session wasn't renamed {retired} ({REASONS[exc.code]}); it will be at the next kaiusap call that reaches the daemon."]
         except RpcError as exc:
             name = None
             self.store.log(f"thread/name/set for {thread} failed: {exc.message}")
@@ -1361,12 +1361,12 @@ class CodexAdapter:
             if pane:
                 return {"pane": pane.key, "suggest": False,
                         "move": {"handle": holder, "from": f"codex:{parent}", "to": key, "reason": "copy", "via": None},
-                        "text": f"You are {holder}; the handle followed this conversation from thread {parent}, which it replaced in this terminal.",
-                        "failed": f"You may be {holder}: this conversation replaced its thread in this terminal, but kaiusap couldn't follow it in time. Ask the user."}
+                        "text": f"You are {holder}; the handle followed this conversation from session {parent}, which it replaced in this terminal.",
+                        "failed": f"You may be {holder}: this conversation replaced its session in this terminal, but kaiusap couldn't follow it in time. Ask the user."}
             return {"suggest": False, "copy_of": {"handle": holder, "from": f"codex:{parent}"}}
         # Codex reports /cd, a continued worktree and /fork into a worktree alike, and a clone never
         # takes the handle, so nothing moves into another directory: the session is asked, and that is an offer.
-        return {"text": f"You may be {holder}: this conversation started from {holder}'s thread {parent}, in another "
+        return {"text": f"You may be {holder}: this conversation started from {holder}'s session {parent}, in another "
                         f"directory. Ask the user whether this is {holder} moving here (/cd, or continuing in a worktree) "
                         "or a copy (/fork).",
                 "offers": [{"handle": holder, "from": f"codex:{parent}"}], "suggest": False}

@@ -78,7 +78,7 @@ def teammate(args):
 
 
 # `sessions`' warning for a resume of a session still running in a terminal (added 2026-11-10 18:09 EST).
-COPY_NOTE = "Still open in another terminal: this starts a second copy of the session."
+SECOND_PROCESS_NOTE = "Still open in another terminal: this opens the same session in a second process."
 
 def app_bundle(command):
     """The outermost .app bundle a program path sits in, or None."""
@@ -135,7 +135,6 @@ class ClaudeAdapter:
     prompt_events = frozenset({"UserPromptSubmit"})
     screen_events = frozenset({"PreToolUse"})  # the spawned-agent tool-call screen
     setup_flags = frozenset()
-    session_noun = "session"
     shown_stays = True  # a start hook's systemMessage stays in the scrollback
 
     @classmethod
@@ -731,7 +730,8 @@ class ClaudeAdapter:
             "claude attach " + shlex.quote(entry["id"]) if where == "background" and entry.get("id") else None)
         return {"cwd": cwd,
                 "name": entry.get("name"), "where": where, "tmux_panes": panes, "hosts": [], "command": command,
-                "trusted": None, "detached": status["detached"], "note": COPY_NOTE if where == "not_in_tmux" else None}
+                "trusted": None, "detached": status["detached"],
+                "note": SECOND_PROCESS_NOTE if where == "not_in_tmux" else None}
 
     def hosts(self, sid, record, pid):
         """The apps hosting a session: one entry when its newest start record says the Claude desktop app started

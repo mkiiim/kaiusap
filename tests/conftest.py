@@ -65,8 +65,8 @@ class FakeProvider(UnavailableProvider):
         return Identity("codex", "a", "codex:a", "/fixture", "root")
 
     def liveness(self, session_key):
-        return {"can_be_woken": False, "why_not": "the thread isn't loaded in the Codex daemon", "reason_code": "thread_not_loaded",
-                "fix": "resume the thread in a Codex that uses the daemon"}
+        return {"can_be_woken": False, "why_not": "the session isn't loaded in Codex's daemon", "reason_code": "thread_not_loaded",
+                "fix": "resume the session in a Codex that uses the daemon"}
 
     def mirror(self, binding):
         return []

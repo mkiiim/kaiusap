@@ -195,6 +195,48 @@ export const KaiusapPlugin = async ({ client, directory, serverUrl }: any) => {
     }
   }
 
+  // A read through the client: its data, or a throw when it failed or came back in a shape not expected.
+  async function data(read: Promise<any>, shape: "object" | "array"): Promise<any> {
+    const result = await read
+    const found = result?.data
+    if (result?.error || !found || typeof found !== "object" || Array.isArray(found) !== (shape === "array")) {
+      throw new Error(result?.error ? JSON.stringify(result.error) : "unexpected answer")
+    }
+    return found
+  }
+
+  // What OpenCode itself holds about a session and its subagents, for `activity`, with no verdict: the status
+  // of each that isn't idle (`busy`, or `retry` while it retries a failed model call; an idle session has none),
+  // and each pending approval and question of theirs, with the status of the tool call that asked it: null when
+  // it came from no tool call, `missing` when the call isn't in its message. A subagent's request names its own
+  // session, so sessions count when their root is this one. Throws when a read fails.
+  async function activity(id: string): Promise<Record<string, unknown>> {
+    const statuses = await data(client.session.status(), "object")
+    const permissions = await data(client._client.get({ url: "/permission" }), "array")
+    const questions = await data(client._client.get({ url: "/question" }), "array")
+    const ours = async (session: unknown) => typeof session === "string" && (await rootOf(session)).root === id
+    const sessions: Record<string, string> = {}
+    for (const [session, status] of Object.entries<any>(statuses)) {
+      if (await ours(session)) sessions[session] = String(status?.type ?? "unknown")
+    }
+    const requests: Record<string, unknown>[] = []
+    for (const [kind, pending] of [["permission", permissions], ["question", questions]] as const) {
+      for (const request of pending) {
+        const session = request?.sessionID
+        if (!(await ours(session))) continue
+        const call = request.tool
+        let tool_call: string | null = null
+        if (call?.messageID && call?.callID) {
+          const message = await data(client.session.message({ path: { id: session, messageID: call.messageID } }), "object")
+          const part = (message.parts ?? []).find((p: any) => p?.type === "tool" && p.callID === call.callID)
+          tool_call = typeof part?.state?.status === "string" ? part.state.status : "missing"
+        }
+        requests.push({ kind, session_id: session, tool_call })
+      }
+    }
+    return { ok: true, sessions, requests }
+  }
+
   async function answer(request: any): Promise<Record<string, unknown>> {
     const id = typeof request?.session_id === "string" ? request.session_id : ""
     if (!id || !touched(id)) return { ok: false, code: "not_live" }
@@ -242,6 +284,13 @@ export const KaiusapPlugin = async ({ client, directory, serverUrl }: any) => {
           }
         } catch {}
         return { ok: true, messages, limits, version: await runningVersion() }
+      } catch (error) {
+        return { ok: false, code: "refused", message: String(error) }
+      }
+    }
+    if (request.type === "activity") {
+      try {
+        return await activity(id)
       } catch (error) {
         return { ok: false, code: "refused", message: String(error) }
       }

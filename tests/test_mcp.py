@@ -446,7 +446,7 @@ def test_codex_unknown_caller_is_refused_for_acting_tools(rig, store):
                     "reply": {"id": "x", "body": "b", "reply_needed": False}, "moot": {"id": "x"}}
             for tool in ACTING:
                 text = refusal(await call(client, tool, args.get(tool), thread=T1))
-                assert text.startswith("kaiusap: kaiusap can't tell whether this Codex session is a subagent (no start record for thread " + T1)
+                assert text.startswith("kaiusap: kaiusap can't tell whether this Codex session is a subagent (no start record for session " + T1)
                 assert text.endswith("). Install the kaiusap plugin, or start the Codex daemon.")
             r = shape(await call(client, "whoami", thread=T1), "whoami")
             assert (r["classification"], r["session_key"], r["reason_code"], r["can_be_woken"]) == ("unknown", None, "unknown_caller", False)
@@ -650,7 +650,7 @@ def test_codex_lookup_by_the_daemon_writes_nothing_before_a_refusal(rig, store, 
                 if caller == "spawned":
                     assert text == "kaiusap: " + SPAWNED_AGENT_TEXT
                 else:
-                    assert text.startswith("kaiusap: kaiusap can't tell whether this Codex session is a subagent (no start record for thread " + T3)
+                    assert text.startswith("kaiusap: kaiusap can't tell whether this Codex session is a subagent (no start record for session " + T3)
                     assert "thread/read failed" in text and text.endswith("). Install the kaiusap plugin, or start the Codex daemon.")
                 assert [q["method"] for q in daemon.requests if q["method"] == "thread/name/set"] == []
             assert snapshot(store) == before, "a refused call wrote to the store"

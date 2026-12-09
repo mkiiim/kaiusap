@@ -36,10 +36,12 @@ def lstart(delta):
 
 class Plugin:
     """A fake of the plugin's socket: one request line per connection, one answer line. `touched` are
-    the sessions this process has seen; `refuse` makes a notice answer `refused`."""
+    the sessions this process has seen; `refuse` makes a notice answer `refused`; `activity` is the answer to an
+    `activity` line, by default an older plugin's `unknown_request`."""
 
     def __init__(self, path, touched, title=None):
         self.path, self.touched, self.title, self.refuse = path, set(touched), title, None
+        self.activity = {"ok": False, "code": "unknown_request"}
         self.requests = []
         Path(path).unlink(missing_ok=True)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -52,6 +54,8 @@ class Plugin:
             return {"ok": False, "code": "not_live"}
         if request["type"] == "notice" and self.refuse:
             return {"ok": False, "code": "refused", "message": self.refuse}
+        if request["type"] == "activity":
+            return self.activity
         if request["type"] == "rename":
             self.title = request["name"]
         if request["type"] == "session":
@@ -469,6 +473,76 @@ def test_sessions_rows_name_the_harness_maker(machine):
     code, result = machine.cli("sessions")
     [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}"]
     assert row["harness_maker"] == "opencode" and row["context"] is None
+
+
+# ----- sessions: activity ------------------------------------------------------------------------------
+
+
+def request(kind, session, tool_call):
+    return {"kind": kind, "session_id": session, "tool_call": tool_call}
+
+
+@pytest.mark.parametrize("sessions, requests, expected", [
+    ({}, [], ("idle", [])),
+    ({ROOT: "busy"}, [], ("working", [])),
+    ({ROOT: "retry"}, [], ("working", [])),  # retrying a failed model call is still the turn under way
+    ({ROOT: "busy"}, [request("permission", ROOT, "running")], ("blocked", ["approval"])),
+    ({ROOT: "busy"}, [request("question", ROOT, "pending")], ("blocked", ["user_input"])),
+    ({ROOT: "busy"}, [request("question", ROOT, "running"), request("permission", ROOT, "running")],
+     ("blocked", ["approval", "user_input"])),
+    # An interrupt during a wait: the turn is over and its tool call failed, the request still pending.
+    ({}, [request("permission", ROOT, "error"), request("question", ROOT, "error")], ("idle", [])),
+    ({ROOT: "busy"}, [request("permission", ROOT, "error")], ("working", [])),  # a new turn, the leftover listed
+    ({ROOT: "busy"}, [request("permission", ROOT, "error"), request("permission", ROOT, "running")],
+     ("blocked", ["approval"])),  # the new turn's own approval beside the leftover
+    ({ROOT: "busy"}, [request("permission", ROOT, "missing")], ("working", [])),
+    # A subagent's request names its own session.
+    ({ROOT: "busy", CHILD: "busy"}, [request("permission", CHILD, "pending")], ("blocked", ["approval"])),
+    ({CHILD: "busy"}, [], ("working", [])),
+    ({ROOT: "busy"}, [request("permission", CHILD, "running")], ("working", [])),  # its subagent isn't busy
+    # A request from no tool call counts while its session is busy.
+    ({ROOT: "busy"}, [request("permission", ROOT, None)], ("blocked", ["approval"])),
+    ({ROOT: "retry"}, [request("permission", ROOT, None)], ("working", [])),
+    ({}, [request("permission", ROOT, None)], ("idle", [])),
+])
+def test_activity_is_decided_from_the_plugins_facts(machine, sessions, requests, expected):
+    plugin = machine.serve({ROOT})
+    plugin.activity = {"ok": True, "sessions": sessions, "requests": requests}
+    machine.hook("session.start")
+    code, result = machine.cli("sessions")
+    [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}"]
+    assert (row["activity"]["state"], row["activity"]["waiting_on"]) == expected
+    assert row["activity"]["observed_at"]
+    assert {"type": "activity", "session_id": ROOT} in plugin.requests
+
+
+@pytest.mark.parametrize("answer", [
+    {"ok": False, "code": "unknown_request"},  # a plugin older than the activity line
+    {"ok": False, "code": "refused", "message": "a read failed"},
+    {"ok": True, "state": "idle", "waiting_on": []},  # a verdict, not the facts
+    {"ok": True, "sessions": [], "requests": []},
+    {"ok": True, "sessions": {ROOT: 1}, "requests": []},
+    {"ok": True, "sessions": {}, "requests": [request("approval", ROOT, "running")]},
+    {"ok": True, "sessions": {}, "requests": [{"kind": "permission", "tool_call": "running"}]},
+    {"ok": True, "sessions": {}, "requests": [request("permission", ROOT, 3)]},
+])
+def test_activity_is_null_when_the_plugin_cant_say(machine, answer):
+    plugin = machine.serve({ROOT})
+    plugin.activity = answer
+    machine.hook("session.start")
+    code, result = machine.cli("sessions")
+    [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}"]
+    assert row["activity"] is None
+
+
+def test_activity_is_null_when_the_session_isnt_live(machine):
+    machine.hook("session.start", pid=OTHER_PID)
+    take(machine, pid=OTHER_PID)
+    del machine.alive[OTHER_PID]
+    machine.write_ps()
+    code, result = machine.cli("sessions")
+    [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}"]
+    assert row["activity"] is None
 
 
 def test_new_after_a_session_with_no_handle_says_and_writes_nothing(machine):

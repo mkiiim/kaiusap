@@ -122,8 +122,8 @@ def render(verb, result):
             return f"uncertain ({r['reason']}) [{r['message_id']}]. If it didn't arrive, {recipient}'s next input may bring the unread-mail note (needs the kaiusap plugin)."
         if r["outcome"] == "woken":
             if r.get("waiting_on"):
-                return (f"woken: {recipient} accepted it as a turn, but its thread is waiting on {waits(r['waiting_on'])}, "
-                        f"so it won't act on this until the user answers there; resume the thread if no terminal shows it. [{r['message_id']}]")
+                return (f"woken: {recipient} accepted it as a turn, but its session is waiting on {waits(r['waiting_on'])}, "
+                        f"so it won't act on this until the user answers there; resume the session if no terminal shows it. [{r['message_id']}]")
             return f"woken: {recipient} accepted it as a turn. [{r['message_id']}]"
         return f"delivered: posted to {recipient}'s session, which decides when to read it. [{r['message_id']}]"
     if verb == "help":

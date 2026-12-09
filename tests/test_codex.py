@@ -164,7 +164,7 @@ def send(a, to="beta", **overrides):
 def fresh_text(handle, thread, command, named=True):
     """What a fresh start's new thread is told when the thread left holds `handle`; `named`: with a generated name."""
     head = re.escape(f"This is a new conversation. It is not {handle}: {handle} stays with the conversation left in this "
-                     f"terminal, thread {thread}. To go back to it: {command}. This thread has no handle. The user can say "
+                     f"terminal, session {thread}. To go back to it: {command}. This session has no handle. The user can say "
                      f"'you are {handle}' to carry on as {handle} here, or give it another name")
     return Told(head + (r", for example [a-z]+-[a-z]+-\d{4}\." if named else r"\."))
 
@@ -172,7 +172,7 @@ def fresh_text(handle, thread, command, named=True):
 def fresh_shown(handle, command):
     """The line the user is shown with it."""
     return Told(re.escape(f"kaiusap: new conversation. {handle} stays with the one you left; to go back: {command}. To carry "
-                          f"on as {handle} here, say 'you are {handle}'; or name this thread") + r", for example [a-z]+-[a-z]+-\d{4}\.")
+                          f"on as {handle} here, say 'you are {handle}'; or name this session") + r", for example [a-z]+-[a-z]+-\d{4}\.")
 
 
 def copy_text(handle):
@@ -370,7 +370,7 @@ def test_liveness_order_and_texts(adapter, store, runner, tmp_path, daemon, code
     adapter.reset()
     live = adapter.liveness(f"codex:{T3}")
     assert (live["reason_code"], live["why_not"], live["fix"]) == (
-        "thread_not_loaded", "the thread isn't loaded in the Codex daemon", "resume the thread in a Codex that uses the daemon")
+        "thread_not_loaded", "the session isn't loaded in Codex's daemon", "resume the session in a Codex that uses the daemon")
     daemon.loaded.remove(T1)
     adapter.reset()
     assert adapter.liveness(key)["reason_code"] == "thread_not_loaded"
@@ -583,8 +583,8 @@ def test_status_read_reports_the_wait(store, providers, runner, adapter, daemon,
     assert reads[0]["params"] == {"threadId": T2, "includeTurns": False}
     text = render("send", result)
     if phrase:
-        assert text == (f"woken: beta accepted it as a turn, but its thread is waiting on {phrase}, so it won't act on this "
-                        f"until the user answers there; resume the thread if no terminal shows it. [{result['message_id']}]")
+        assert text == (f"woken: beta accepted it as a turn, but its session is waiting on {phrase}, so it won't act on this "
+                        f"until the user answers there; resume the session if no terminal shows it. [{result['message_id']}]")
     else:
         assert text == f"woken: beta accepted it as a turn. [{result['message_id']}]"
     events = [e for e in store.events() if e.get("message_id") == result["message_id"]]
@@ -629,13 +629,13 @@ def test_sessions_lists_a_loaded_thread_without_pane(store, providers, runner, a
     result = a.run("sessions", {})
     rows = {r["handle"]: r for r in result["sessions"]}
     assert rows["beta"]["where"] == "not_in_tmux" and rows["beta"]["command"].endswith(f"codex resume {rows['beta']['session_id']}")
-    assert rows["beta"]["note"].startswith("Still open elsewhere: this joins the same thread as a second terminal, not a copy.")
+    assert rows["beta"]["note"].startswith("Still open elsewhere: this attaches a second terminal to the same session, in the same process.")
     lines = render("sessions", result).splitlines()
     beta = [line for line in lines if line.startswith("beta  ")]
     assert beta == [f"beta  Codex  /elsewhere  running, not in tmux  codex:{T2}"]
     at = lines.index(beta[0])
     assert lines[at + 1:at + 3] == [f"cd /elsewhere && codex resume {T2}",
-                                    "Still open elsewhere: this joins the same thread as a second terminal, not a copy."]
+                                    "Still open elsewhere: this attaches a second terminal to the same session, in the same process."]
 
 
 def rollout(tmp_path, *lines):
@@ -805,13 +805,14 @@ def test_sessions_rows_and_commands(store, providers, runner, adapter, daemon, c
     # Loaded, no pane shows it: running, not in tmux, with the resume and its warning (2026-11-10 18:09 EST).
     assert rows[None]["session_id"] == T2 and rows[None]["where"] == "not_in_tmux" and rows[None]["cwd"] == "/elsewhere"
     assert rows[None]["command"] == f"cd /elsewhere && codex resume {T2}" and rows[None]["tmux_panes"] == []
-    assert rows[None]["note"] == "Still open elsewhere: this joins the same thread as a second terminal, not a copy."
+    assert rows[None]["note"] == ("Still open elsewhere: this attaches a second terminal to the same session, "
+                                  "in the same process.")
     assert rows["delta"]["where"] == "not_running" and rows["delta"]["command"] == "cd /work/four && codex resume 019a1b2c-4444-7000-8000-000000000004"
     runner.all = ["codex --no-daemon"]
     adapter.reset()
     rows = {r["handle"]: r for r in a.run("sessions", {})["sessions"]}
     assert rows["delta"]["where"] == "unknown" and rows["delta"]["command"] == "cd /work/four && codex resume 019a1b2c-4444-7000-8000-000000000004"
-    assert rows["delta"]["note"] == "kaiusap can't tell whether this thread is open somewhere: this could start a second copy."
+    assert rows["delta"]["note"] == "kaiusap can't tell whether this session is open somewhere: this could open the same session in a second process."
     runner.all = ["codex exec 'x'", "codex app-server --listen unix:///x"]
     adapter.reset()
     assert {r["handle"]: r for r in a.run("sessions", {})["sessions"]}["delta"]["where"] == "not_running"
@@ -826,7 +827,7 @@ def test_sessions_without_daemon_or_directory(store, providers, runner, adapter,
     gone.run("iam", {"handle": "delta"})
     rows = gone.run("sessions", {})
     row = rows["sessions"][0]
-    assert row["where"] == "not_running" and row["command"] == f"codex resume {T1}" and row["note"] == "(run it in the thread's directory)"
+    assert row["where"] == "not_running" and row["command"] == f"codex resume {T1}" and row["note"] == "(run it in the session's directory)"
     assert rows["warnings"] == ["Session discovery is not implemented for claude yet."]
 
 
@@ -897,7 +898,7 @@ def test_fork_lineage_moves_or_copies(store, providers, runner, adapter, daemon,
     result = follow(store, providers, event("fork", T3, "/work/three"))
     # Another directory moves nothing; the thread is asked, an offer (step 1).
     assert not result["moved"] and handles(store)["alpha"]["session_key"] == f"codex:{T1}"
-    assert result["texts"] == [f"You may be alpha: this conversation started from alpha's thread {T1}, in another directory. Ask the user whether this is alpha moving here (/cd, or continuing in a worktree) or a copy (/fork)."]
+    assert result["texts"] == [f"You may be alpha: this conversation started from alpha's session {T1}, in another directory. Ask the user whether this is alpha moving here (/cd, or continuing in a worktree) or a copy (/fork)."]
     adapter.reset()
     # The user: "you are alpha". T1 is loaded (live), so the first call asks for the user's confirmation.
     with pytest.raises(Error) as asked:
@@ -1063,7 +1064,7 @@ def test_a_fork_the_pane_switched_to_takes_the_handle(store, providers, runner, 
     start(store, T3, "fork")
     result = follow(store, providers, event("fork", T3))
     assert result["moved"] and result["line"]["reason"] == "copy" and result["line"]["moved_from"]["session_id"] == T1
-    assert result["texts"] == [f"You are alpha; the handle followed this conversation from thread {T1}, which it replaced in this terminal."]
+    assert result["texts"] == [f"You are alpha; the handle followed this conversation from session {T1}, which it replaced in this terminal."]
     assert handles(store)["alpha"]["session_key"] == f"codex:{T3}"
     assert daemon.names[T3] == "alpha" and daemon.names[T1].startswith("alpha~")
 
@@ -1315,7 +1316,7 @@ def test_review_unknown_daemon_state_offers_resume_with_warning(store, providers
     from kaiusap.adapters.daemon import DaemonError
     monkeypatch.setattr(adapter, "open", lambda *args: (_ for _ in ()).throw(DaemonError(code)))
     row = adapter.row(T1)
-    assert row["where"] == "unknown" and row["command"].endswith(f"codex resume {T1}") and row["note"].startswith("kaiusap can't tell whether this thread is open somewhere: this could start a second copy.")
+    assert row["where"] == "unknown" and row["command"].endswith(f"codex resume {T1}") and row["note"].startswith("kaiusap can't tell whether this session is open somewhere: this could open the same session in a second process.")
 
 
 def test_review_status_observes_other_panes(store, adapter, runner, daemon, codex_bin):
@@ -1535,7 +1536,7 @@ def test_cli_lookup_by_the_daemon_writes_nothing_before_a_refusal(store, provide
         if caller == "spawned":
             assert result["error"] == "kaiusap: " + SPAWNED_AGENT_TEXT
         else:
-            assert result["error"].startswith("kaiusap: kaiusap can't tell whether this Codex session is a subagent (no start record for thread " + T3)
+            assert result["error"].startswith("kaiusap: kaiusap can't tell whether this Codex session is a subagent (no start record for session " + T3)
             assert "thread/read failed" in result["error"]
         assert adapter._daemon is None
     assert snapshot(store) == before, "a refused call wrote to the store"
@@ -2235,7 +2236,7 @@ def test_checklist_fork_to_another_directory_asks_and_a_confirmation_continues(w
     held_by_t1(world)
     world.daemon.threads[T3] = {"forkedFromId": T1}
     text = world.start(T3, "fork", "/work/two")
-    assert text == f"You may be alpha: this conversation started from alpha's thread {T1}, in another directory. Ask the user whether this is alpha moving here (/cd, or continuing in a worktree) or a copy (/fork)."  # asked, nothing moved
+    assert text == f"You may be alpha: this conversation started from alpha's session {T1}, in another directory. Ask the user whether this is alpha moving here (/cd, or continuing in a worktree) or a copy (/fork)."  # asked, nothing moved
     assert world.holder("alpha") == f"codex:{T1}"
     # The user says "you are alpha"; T1 is loaded (live), so kaiusap asks the user to confirm first.
     code, asked = world.verb(T3, "iam", "alpha")
@@ -2264,7 +2265,7 @@ def test_checklist_fork_walks_past_threads_without_a_start_record(world):
     held_by_t1(world)
     world.daemon.threads[T4] = {"forkedFromId": T1}
     world.daemon.threads[T3] = {"forkedFromId": T4}
-    assert world.start(T3, "fork", "/work/two").startswith("You may be alpha: this conversation started from alpha's thread " + T1)
+    assert world.start(T3, "fork", "/work/two").startswith("You may be alpha: this conversation started from alpha's session " + T1)
     assert world.holder("alpha") == f"codex:{T1}"  # asked, nothing moved
 
 
@@ -2433,7 +2434,7 @@ def test_checklist_the_walk_back_passes_threads_holding_nothing(world):
     world.verb(T4, "whoami")  # T4 shown, looked at, never prompted
     world.title("%1", f"Codex | {T2}")
     assert world.start(T2, "clear").startswith(f"This is a new conversation. It is not alpha: alpha stays with the "
-                                               f"conversation left in this terminal, thread {T1}.")
+                                               f"conversation left in this terminal, session {T1}.")
     assert world.holder("alpha") == f"codex:{T1}"
 
 
@@ -2622,7 +2623,7 @@ def test_checklist_a_start_hook_never_runs_the_pending_name_catch_up(world, tmp_
     world.start(T1, "startup")  # so `iam` can place T1 without the daemon, from its start record
     fake_codex(tmp_path / "bin", os.path.join(socket_dir, "d.sock"), exit_code=1)
     code, result = world.verb(T1, "iam", "alpha")
-    assert code == 0 and any("The Codex thread name wasn't set" in w for w in result["warnings"])
+    assert code == 0 and any("The Codex session's name wasn't set" in w for w in result["warnings"])
     assert world.events("named") == []
     fake_codex(tmp_path / "bin", os.path.join(socket_dir, "d.sock"))
     world.pane("%1", f"Codex | {T3}", session="alpha")

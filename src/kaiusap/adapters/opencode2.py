@@ -301,7 +301,6 @@ class OpenCode2Adapter(TerminalProcesses):
     screen_events = frozenset({"tool.execute.before"})
     screened_tools = SCREENED_TOOLS
     setup_flags = frozenset({"opencode", "opencode_config", "opencode_command"})  # choosing the OpenCode provider
-    session_noun = "session"
     shown_stays = False  # the service part can show the user nothing, so the session tells them
 
     @classmethod

@@ -153,10 +153,10 @@ def test_resume_command_is_alone_on_its_line(store):
     from kaiusap.cli import render
     result = {"sessions": [{"handle": "alpha", "provider": "codex", "cwd": None, "where": "not_running",
                             "session_key": "codex:thread", "command": "codex resume thread",
-                            "note": "(run it in the thread's directory)"}]}
+                            "note": "(run it in the session's directory)"}]}
     lines = render("sessions", result).splitlines()
     assert "codex resume thread" in lines
-    assert "(run it in the thread's directory)" in lines
+    assert "(run it in the session's directory)" in lines
 
 
 # A null field never prints as the word None. Column renderers (`who`,
@@ -168,7 +168,7 @@ def test_who_with_null_name_and_directory_prints_dashes_and_json_keeps_null(pair
     assert code == 0 and not err
     assert 'None' not in out
     lines = out.splitlines()
-    assert lines[0].startswith("alpha  Codex  -  -  not reachable (the thread isn't loaded in the Codex daemon)")
+    assert lines[0].startswith("alpha  Codex  -  -  not reachable (the session isn't loaded in Codex's daemon)")
     code, out, err = invoke(store, ['who', '--json'], provider=FakeProvider())
     rows = json.loads(out)['handles']
     assert code == 0 and all(row['cwd'] is None and row['name'] is None for row in rows)

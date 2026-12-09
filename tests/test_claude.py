@@ -562,7 +562,7 @@ def test_listing_and_who_with_teammates_and_failure(rig, store):
     assert rows[0]['cwd'] == '/live' and rows[0]['name'] == 'Provider title'
     assert rows[0]['where'] == 'not_in_tmux'  # no socket still running
     assert rows[0]['command'] == 'cd /live && claude --resume old'
-    assert rows[0]['note'] == 'Still open in another terminal: this starts a second copy of the session.'
+    assert rows[0]['note'] == 'Still open in another terminal: this opens the same session in a second process.'
     providers = Providers({'claude': adapter}, store)
     who = Core(store, Identity(), providers).run('who', {})['handles'][0]
     assert who['name'] == 'Provider title' and who['reason_code'] == 'no_socket'
