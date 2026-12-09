@@ -81,17 +81,17 @@ def _follow(store, providers, event, deadline=None, settings=None):
 
 
 # What a session that holds no handle is told when kaiusap knows where it came from, and the line the user is
-# shown with it. `{noun}` is the provider's word for a session.
+# shown with it.
 FRESH = ("This is a new conversation. It is not {handle}: {handle} stays with the conversation left in this terminal, "
-         "{noun} {id}. To go back to it: {open}. This {noun} has no handle. The user can say 'you are {handle}' to "
+         "session {id}. To go back to it: {open}. This session has no handle. The user can say 'you are {handle}' to "
          "carry on as {handle} here, or give it another name{example}.")
 FRESH_SHOWN = ("kaiusap: new conversation. {handle} stays with the one you left; to go back: {open}. To carry on as "
-               "{handle} here, say 'you are {handle}'; or name this {noun}{example}.")
+               "{handle} here, say 'you are {handle}'; or name this session{example}.")
 COPY = ("This conversation is a copy of {handle}'s. It has no handle. To carry on as {handle} here, the user says "
         "'you are {handle}'.")
 COPY_SHOWN = ("kaiusap: this conversation is a copy of {handle}'s and holds no handle. To carry on as {handle} here, "
               "say 'you are {handle}'.")
-CLONE = ("This conversation is not {handle}'s current one. {handle} went on in {noun} {id}; what was said there isn't "
+CLONE = ("This conversation is not {handle}'s current one. {handle} went on in session {id}; what was said there isn't "
          "here. To carry on as {handle} from there: {open}. To continue from here instead, the user says 'you are {handle}'.")
 CLONE_SHOWN = ("kaiusap: this conversation is not {handle}'s current one. {handle} went on elsewhere; to go to it: "
                "{open}. To continue as {handle} here, say 'you are {handle}'.")
@@ -108,7 +108,6 @@ def place(store, providers, adapter, event, proposal, deadline=None):
     (`unplaced`), or a clone, which the base finds itself. Writes the offer, and for a fresh start the generated
     name and the session's name. None when none applies."""
     key = event["session_key"]
-    noun = adapter.session_noun
     fresh, copy_of = proposal.get("fresh"), proposal.get("copy_of")
     if fresh:
         handle, source = fresh["handle"], fresh["from"]
@@ -116,7 +115,7 @@ def place(store, providers, adapter, event, proposal, deadline=None):
         record_offers(store, key, [{"handle": handle, "from": source}], deadline)
         name = generated(store, key, deadline)
         example = f", for example {name}" if name else ""
-        fields = {"handle": handle, "noun": noun, "id": source.split(":", 1)[1], "example": example,
+        fields = {"handle": handle, "id": source.split(":", 1)[1], "example": example,
                   "open": reopen(providers, source, event.get("cwd"))}
         from .model import retirement_name
         try:
@@ -138,7 +137,7 @@ def place(store, providers, adapter, event, proposal, deadline=None):
             return None
         handle, current = found["handle"], found["session_key"]
         record_offers(store, key, [{"handle": handle, "from": current}], deadline)
-        fields = {"handle": handle, "noun": noun, "id": current.split(":", 1)[1],
+        fields = {"handle": handle, "id": current.split(":", 1)[1],
                   "open": reopen(providers, current, event.get("cwd"))}
         text, line = CLONE.format(**fields), CLONE_SHOWN.format(**fields)
     if not adapter.shown_stays:

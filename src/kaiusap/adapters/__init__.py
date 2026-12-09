@@ -42,7 +42,6 @@ class Provider(Protocol):
     prompt_events: frozenset[str]  # of those, the prompt hook's, which adds the unread-mail note on every call
     screen_events: frozenset[str]  # of those, the tool-call screens decided by `pre_tool`, before any store work
     setup_flags: frozenset[str]  # the `kaiusap setup` flags its `setup_items` read from `setup.options`, as keys
-    session_noun: str  # its word for a session in what a session is told: "session", or "thread"
     shown_stays: bool  # whether the line `show` gives the user stays on screen; if not, the session is asked to tell the user
 
     @classmethod
@@ -171,7 +170,6 @@ class UnavailableProvider:
     prompt_events = frozenset()
     screen_events = frozenset()
     setup_flags = frozenset()
-    session_noun = "session"
     shown_stays = False
 
     @classmethod

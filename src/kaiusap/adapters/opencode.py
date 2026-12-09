@@ -73,6 +73,11 @@ FIXES = {
 # The time limits, in seconds, for a line to the plugin's socket.
 CONNECT_LIMIT, WRITE_LIMIT, ANSWER_LIMIT, DELIVERY_LIMIT = 2, 5, 10, 20
 LOOKUP_LIMIT = 2  # a `session` or `context` line outside a delivery: best effort
+# `activity`, from the plugin's facts: the session statuses that mean a turn is under way (`retry` while OpenCode
+# retries a failed model call), the tool call statuses of a request still waited on, and each request's wait.
+ACTIVE_STATUSES = {"busy", "retry"}
+WAITING_CALLS = {"pending", "running"}
+REQUEST_WAITS = {"permission": "approval", "question": "user_input"}
 
 # `setup`: the three items, at their places in its order.
 SETUP_PLUGIN, SETUP_MCP, SETUP_VERSION = 7, 8, 9
@@ -116,7 +121,6 @@ class OpenCodeAdapter(TerminalProcesses):
     screen_events = frozenset({"tool.execute.before"})
     screened_tools = SCREENED_TOOLS
     setup_flags = frozenset({"opencode", "opencode_config", "opencode_command"})  # choosing the OpenCode provider
-    session_noun = "session"
     shown_stays = False  # the plugin's toast passes
 
     @classmethod
@@ -747,7 +751,7 @@ class OpenCodeAdapter(TerminalProcesses):
                 pass
 
     def ask(self, path, request, limit):
-        """A lookup line (`session`, `rename`, `context`): its answer, or None when the plugin couldn't be asked."""
+        """A lookup line (`session`, `rename`, `context`, `activity`): its answer, or None when the plugin couldn't be asked."""
         if not path:
             return None
         saved = self._deadline
@@ -885,8 +889,36 @@ class OpenCodeAdapter(TerminalProcesses):
         return self._contexts[session]
 
     def activity(self, session_key):
-        """None: OpenCode 1.x's plugin events could give it, but not until setting and clearing it on every path is proven."""
-        return None
+        """What a live session and its subagents are doing, from what the plugin reads of OpenCode's own state in
+        its process: each one's status, and their pending approvals and questions with the status of the tool call
+        that asked each. An interrupt during such a wait ends the turn and fails its tool call but leaves the
+        request pending, so a request counts only while its session is busy or retrying and its tool call is
+        still pending or running (or, from no tool call, while its session is busy). `blocked` on `approval` or `user_input` for such
+        a request; `working` while any of the sessions is busy or retrying; else `idle`. None when the session
+        isn't live, the plugin is too old to say (`unknown_request`), its read failed, its answer has a shape not
+        recognised, or the key is a subagent's."""
+        from . import activity_reading
+        session = root_of(session_key)
+        if not session or "/" in session_key:
+            return None
+        record = self.live_record(session)
+        if not record or not record.get("socket"):
+            return None
+        answer = self.ask(record["socket"], {"type": "activity", "session_id": session}, LOOKUP_LIMIT)
+        if not answer or answer.get("ok") is not True:
+            return None
+        sessions, requests = answer.get("sessions"), answer.get("requests")
+        if not (isinstance(sessions, dict) and all(isinstance(v, str) for v in sessions.values())
+                and isinstance(requests, list) and all(
+                    isinstance(r, dict) and r.get("kind") in REQUEST_WAITS and isinstance(r.get("session_id"), str)
+                    and (r.get("tool_call") is None or isinstance(r.get("tool_call"), str)) for r in requests)):
+            return None
+        active = {name for name, status in sessions.items() if status in ACTIVE_STATUSES}
+        waits = [REQUEST_WAITS[r["kind"]] for r in requests if r["session_id"] in active and (
+            r["tool_call"] in WAITING_CALLS if r["tool_call"] is not None else sessions[r["session_id"]] == "busy")]
+        if waits:
+            return activity_reading("blocked", waits)
+        return activity_reading("working" if active else "idle")
 
     def harness_version(self, session_key):
         """The running OpenCode process's version, which the plugin reads from its own process

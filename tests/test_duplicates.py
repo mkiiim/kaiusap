@@ -74,7 +74,7 @@ ALLOWED_TEXTS = {
     "OpenCode 2's service didn't answer in time.",
     "OpenCode 2's service refused the connection.",
     "Pending Codex names couldn't be applied: ",
-    "The Codex thread wasn't renamed ",
+    "The Codex session wasn't renamed ",
     'This conversation has no handle; if it is a copy of another one, the original keeps its handle.',
     'This conversation is a copy of another one, which held no handle; you have no handle.',
     'a store failure interrupted the send after the attempt line was written and before the notice was sent',
