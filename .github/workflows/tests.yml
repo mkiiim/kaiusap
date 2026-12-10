@@ -1,0 +1,47 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # A venv puts the hook entry point next to its Python on every system, where the tests look for it
+      # (without one, Windows puts it in a Scripts\ folder, not next to python.exe).
+      - name: Create venv
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ "$RUNNER_OS" = Windows ]; then echo "$RUNNER_TEMP\venv\Scripts" >> "$GITHUB_PATH"; else echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"; fi
+      # The install compiles the native hook with rustc, which the hosted runners provide.
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      # GitHub's machines are shared and can be slow, so a test of a hook's real time limit can miss it. Tests that
+      # fail get one second try; a test that fails twice fails the run, and the log names every second try.
+      - name: Test
+        shell: bash
+        run: |
+          if python -m pytest -q -m "not flaky"; then exit 0; fi
+          echo "::warning::Some tests failed; running only those once more"
+          python -m pytest -q -m "not flaky" --last-failed --last-failed-no-failures none

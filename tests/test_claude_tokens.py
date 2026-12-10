@@ -66,8 +66,16 @@ def test_the_token_file_is_for_the_user_alone(tmp_path, processes):
     assert advapi32.GetNamedSecurityInfoW(str(claude_tokens.path(store)), 1, 5, None, None, None, None,
                                           ctypes.byref(descriptor)) == 0
     assert advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 5, ctypes.byref(text), None)
+    # Windows writes a well-known account by its alias (LA for the built-in Administrator), so the expected
+    # descriptor is turned into text the same way before comparing.
     sid = system._user_sid()
-    assert text.value == f"O:{sid}D:P(A;;FA;;;{sid})"
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), wintypes.LPVOID]
+    expected, expected_text = wintypes.LPVOID(), wintypes.LPWSTR()
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"O:{sid}D:P(A;;FA;;;{sid})", 1,
+                                                                        ctypes.byref(expected), None)
+    assert advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(expected, 1, 5, ctypes.byref(expected_text), None)
+    assert text.value == expected_text.value
 
 
 def test_an_unreadable_token_file_is_started_again_and_logged(tmp_path, processes):

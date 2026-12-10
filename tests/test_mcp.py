@@ -29,6 +29,9 @@ from skips import windows_ancestry  # noqa: E402
 
 SRC = str(Path(kaiusap.__file__).resolve().parent.parent)
 START = "2026-10-01T00:00:00Z"
+# Fake process ids above Linux's largest possible pid (2**22), so /proc never has a real process under them.
+PID = 4194401
+PEER_PID = 4194403
 STAMP = datetime.fromisoformat(START).astimezone().strftime("%a %b %d %H:%M:%S %Y")
 T1 = "019a1b2c-1111-7000-8000-000000000001"
 T2 = "019a1b2c-2222-7000-8000-000000000002"
@@ -49,8 +52,8 @@ ACTING_ARGS = {"iam": {"handle": "x"}, "send": {"to": "a", "subject": "s", "repl
 class Rig:
     """Fake `claude`, `ps`, `tmux` and `codex` executables the server subprocess finds on its PATH.
 
-    `ps` answers the ancestor walk (the test process's parent is the fake claude, pid 10,
-    whose parent is 1) and the start time of pids 10 and 30; `claude` prints `listing`
+    `ps` answers the ancestor walk (the test process's parent is the fake claude, PID,
+    whose parent is 1) and the start time of PID and PEER_PID; `claude` prints `listing`
     unless `fail` exists; `codex` prints the fake daemon's address unless `no_codex` exists.
     """
 
@@ -69,8 +72,8 @@ class Rig:
         fake_program(self.bin, "ps", f"""args = sys.argv[1:]
 last = args[-1] if args else ""
 if args[1:2] == ["ppid="]:
-    print({{"{os.getpid()}": "10", "10": "1"}}.get(last, "0"))
-elif args[1:2] == ["-o"] and last in ("10", "30"):
+    print({{"{os.getpid()}": "{PID}", "{PID}": "1"}}.get(last, "0"))
+elif args[1:2] == ["-o"] and last in ("{PID}", "{PEER_PID}"):
     print("{STAMP} /fixture/claude")
 else:
     sys.exit(1)""")
@@ -146,7 +149,7 @@ def codex_start(store, thread, cwd="/fixture", **extra):
     store.start({"at": now(), "provider": "codex", "session_id": thread, "session_key": f"codex:{thread}", "source": "startup", "cwd": cwd, **extra})
 
 
-def claude_start(store, sid, pid=10, socket_path=None, at=None, cwd="/fixture", **extra):
+def claude_start(store, sid, pid=PID, socket_path=None, at=None, cwd="/fixture", **extra):
     ClaudeAdapter(store).record({"record": {
         "at": at or now(), "provider": "claude", "session_id": sid, "session_key": "claude:" + sid, "source": "startup",
         "cwd": cwd, "pid": pid, "process_started_at": START, "socket": socket_path, "teammate": False,
@@ -468,9 +471,9 @@ def test_claude_unidentified_listing_failed_and_no_record(rig, store):
                                                         "send": {"to": "a", "subject": "s", "reply_needed": True},
                                                         "reply": {"id": "x", "body": "b", "reply_needed": False}}.get(tool))) == "kaiusap: " + LISTING_ERROR
             rig.fail.unlink()
-            rig.list({"pid": 10, "sessionId": "other", "cwd": "/fixture", "kind": "interactive"})
+            rig.list({"pid": PID, "sessionId": "other", "cwd": "/fixture", "kind": "interactive"})
             assert refusal(await call(client, "whoami")) == "kaiusap: " + NO_RECORD
-            rig.list({"pid": 10, "sessionId": "abc", "cwd": "/fixture", "kind": "background", "id": "job12345"})
+            rig.list({"pid": PID, "sessionId": "abc", "cwd": "/fixture", "kind": "background", "id": "job12345"})
             store.root.joinpath("sessions/starts.jsonl").unlink()
             before = ("kaiusap can't tell which session is calling: this session started before kaiusap's start hook ran; "
                       "quit and run claude --resume abc so it runs (for a background session, claude stop job12345 first), "
@@ -501,10 +504,10 @@ def test_claude_unidentified_listing_failed_and_no_record(rig, store):
 @windows_ancestry
 def test_claude_identity_ignores_stale_session_variable_and_follows_a_clear(rig, store):
     claude_start(store, "old")
-    rig.list({"pid": 10, "sessionId": "old", "cwd": "/live", "kind": "interactive", "name": "work"})
+    rig.list({"pid": PID, "sessionId": "old", "cwd": "/live", "kind": "interactive", "name": "work"})
 
     async def scenario():
-        async with rig.server("claude", CLAUDE_CODE_SESSION_ID="stale", CLAUDE_PID="10", CODEX_THREAD_ID=T1) as client:
+        async with rig.server("claude", CLAUDE_CODE_SESSION_ID="stale", CLAUDE_PID=str(PID), CODEX_THREAD_ID=T1) as client:
             r = shape(await call(client, "whoami"), "whoami")
             # cwd is the listing's for this process in this call, ahead of the record's /fixture.
             assert (r["session_key"], r["handle"], r["cwd"], r["classification"]) == ("claude:old", None, "/live", "root")
@@ -512,10 +515,10 @@ def test_claude_identity_ignores_stale_session_variable_and_follows_a_clear(rig,
             r = shape(await call(client, "iam", {"handle": "alpha"}), "iam")
             assert r["session_key"] == "claude:old"
             line = list(store.rows("handles.jsonl"))[-1]
-            assert (line["pid"], line["process_started_at"], line["by_session"]) == (10, START, "old")
+            assert (line["pid"], line["process_started_at"], line["by_session"]) == (PID, START, "old")
             # A /clear in the same process: the next call identifies the new session without a restart.
             claude_start(store, "new", source="clear", cwd="/cleared")
-            rig.list({"pid": 10, "sessionId": "new", "kind": "interactive"})
+            rig.list({"pid": PID, "sessionId": "new", "kind": "interactive"})
             r = shape(await call(client, "whoami"), "whoami")
             assert r["session_key"] == "claude:new" and r["handle"] is None
             assert r["cwd"] == "/cleared"  # no cwd in the listing entry: the session's last recorded directory
@@ -530,9 +533,9 @@ def test_claude_send_delivers_through_the_server(rig, store):
     claude_start(store, "mine")
     inbox = FakeInbox()
     inbox.admit(store, "peer")  # on Windows, the token the peer posts with
-    claude_start(store, "peer", pid=30, socket_path=inbox.path)
-    rig.list({"pid": 10, "sessionId": "mine", "cwd": "/fixture", "kind": "interactive"},
-             {"pid": 30, "sessionId": "peer", "cwd": "/elsewhere", "kind": "interactive", "name": "peer"})
+    claude_start(store, "peer", pid=PEER_PID, socket_path=inbox.path)
+    rig.list({"pid": PID, "sessionId": "mine", "cwd": "/fixture", "kind": "interactive"},
+             {"pid": PEER_PID, "sessionId": "peer", "cwd": "/elsewhere", "kind": "interactive", "name": "peer"})
 
     async def scenario():
         async with rig.server("claude") as client:
@@ -540,7 +543,7 @@ def test_claude_send_delivers_through_the_server(rig, store):
             # The peer takes its handle through the CLI's seam: a start record and a handle line of its own.
             store.append("handles.jsonl", {"at": now(), "id": "20261101T000000Z-peerxx", "handle": "beta", "reason": "iam",
                                            "session_id": "peer", "session_key": "claude:peer", "provider": "claude", "by_session": "peer",
-                                           "by_session_key": "claude:peer", "pid": 30, "process_started_at": START,
+                                           "by_session_key": "claude:peer", "pid": PEER_PID, "process_started_at": START,
                                            "moved_from": None, "via": None, "also_released": None})
             r = shape(await call(client, "send", {"to": "beta", "subject": "Hello", "reply_needed": False, "context": "Over MCP"}), "send")
             assert (r["outcome"], r["reason_code"], r["paste_line"]) == ("delivered", None, None)
@@ -726,7 +729,7 @@ def test_codex_call_without_thread_id_is_unidentified(rig, store, meta):
 def test_calls_run_concurrently_one_held_open_by_a_slow_listing(rig, store):
     import time
     claude_start(store, "old")
-    rig.list({"pid": 10, "sessionId": "old", "cwd": "/live", "kind": "interactive"})
+    rig.list({"pid": PID, "sessionId": "old", "cwd": "/live", "kind": "interactive"})
     rig.slow.touch()  # the fake `claude agents --json` now takes 2 s, within its 3 s limit
 
     async def scenario():
