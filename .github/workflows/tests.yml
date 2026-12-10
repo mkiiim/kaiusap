@@ -27,6 +27,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # A venv puts the hook entry point next to its Python on every system, where the tests look for it
+      # (without one, Windows puts it in a Scripts\ folder, not next to python.exe).
+      - name: Create venv
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          if [ "$RUNNER_OS" = Windows ]; then echo "$RUNNER_TEMP\venv\Scripts" >> "$GITHUB_PATH"; else echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"; fi
       # The install compiles the native hook with rustc, which the hosted runners provide.
       - name: Install
         run: python -m pip install -e ".[test]"
