@@ -23,6 +23,8 @@ from installer.context import Context, Stop, StepFailed  # noqa: E402
 
 # Taken here, before a test's PATH holds no program and starting one is guarded.
 REAL_PATH, START = os.environ.get("PATH", ""), subprocess.Popen
+# The environment before the tests isolate the home: rustup finds its toolchains under the real one.
+REAL_ENVIRON = dict(os.environ)
 BUILD = {"version": "0.4.1", "commit": "c7a1d7b35c20d5930219ac486f653ef840caece5", "commit_date": "2026-12-02T10:00:00Z",
          "dirty": False}
 NOW = datetime(2026, 12, 2, 18, 30, 5, tzinfo=timezone.utc)
@@ -424,14 +426,10 @@ def test_a_running_launcher_is_set_aside_and_keeps_running(tmp_path, machine):
     ctx = context(tmp_path, machine)
     first = build(tmp_path, machine)
     (tmp_path / "sleep.rs").write_text("fn main() { std::thread::sleep(std::time::Duration::from_secs(30)) }")
-    # Built in a folder of its own: the fake build left a launcher.pdb that isn't a real debug file, which the
-    # MSVC linker would try to update.
-    (tmp_path / "real").mkdir()
-    built = START([REAL_RUSTC, "-o", str(tmp_path / "real" / "launcher.exe"), str(tmp_path / "sleep.rs")],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    built = START([REAL_RUSTC, "-o", str(first / "launcher.exe"), str(tmp_path / "sleep.rs")],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=REAL_ENVIRON)
     errors = built.communicate(timeout=120)[1]
     assert built.returncode == 0, errors
-    shutil.copyfile(tmp_path / "real" / "launcher.exe", first / "launcher.exe")
     versions.place_launcher(ctx, first)
     running = START([str(ctx.kaiusap_bin)])
     try:

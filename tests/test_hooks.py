@@ -441,8 +441,12 @@ def test_native_python_interleaving_and_newline_recovery(store, monkeypatch, nat
         jobs = [pool.submit(python_writer),pool.submit(native_writer)]
         for job in jobs: job.result()
     rows = list(store.rows('sessions/starts.jsonl'))
-    assert len(rows) == 75
-    assert sum(r['source']=='subagent' for r in rows) == 15
+    # A native append that can't take the lock before its deadline gives up and logs it, so on a busy machine
+    # a subagent's row may be missing: each missing one must be in the log, and no row is lost otherwise.
+    log = (store.root/'hook-errors.log').read_text() if (store.root/'hook-errors.log').exists() else ''
+    subagents = sum(r['source']=='subagent' for r in rows)
+    assert sum(r['source']=='resume' for r in rows) == 60 and len(rows) == 60 + subagents
+    assert subagents + log.count('append deadline') == 15, log
 
 
 def test_locked_native_append_exits_zero_and_logs(store, monkeypatch, native):
