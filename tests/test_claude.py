@@ -315,7 +315,7 @@ def test_liveness_order(rig, store, tmp_path, case, code):
         if case == 'listed_moved':
             run.rows = [{'pid': 20, 'sessionId': 'else'}]
     if case in {'detached', 'background'}:
-        run.panes = '%1\twork\t0\t7\t42'
+        run.panes = '%1\twork\t0\t7\t42\t10'
         (store.root / 'settings.json').write_text('{"wake_detached": false}')
         if case == 'background':
             run.rows[0]['kind'] = 'background'
@@ -562,7 +562,8 @@ def test_listing_and_who_with_teammates_and_failure(rig, store):
     assert rows[0]['cwd'] == '/live' and rows[0]['name'] == 'Provider title'
     assert rows[0]['where'] == 'not_in_tmux'  # no socket still running
     assert rows[0]['command'] == 'cd /live && claude --resume old'
-    assert rows[0]['note'] == 'Still open in another terminal: this opens the same session in a second process.'
+    assert rows[0]['note'] == ('Still open in another terminal: this opens the same session in a second process, '
+                               'which may not see new turns in the other process.')
     providers = Providers({'claude': adapter}, store)
     who = Core(store, Identity(), providers).run('who', {})['handles'][0]
     assert who['name'] == 'Provider title' and who['reason_code'] == 'no_socket'
@@ -1091,7 +1092,8 @@ def test_sessions_shows_both_terminals_and_puts_running_first(rig, store):
     start(store, tmux_pane='7@42:%1')
     start(store, pid=20, tmux_pane='7@42:%2')
     run.rows = [{'pid': 10, 'sessionId': 'old'}, {'pid': 20, 'sessionId': 'old'}]
-    run.panes = '%1\tfirst pane\t1\t7\t42\n%2\tsecond pane\t0\t7\t42'
+    run.parents.update({10: 5, 5: 1, 20: 6, 6: 1})  # each Claude process under its pane's shell
+    run.panes = '%1\tfirst pane\t1\t7\t42\t5\n%2\tsecond pane\t0\t7\t42\t6'
     providers = Providers({'claude': adapter}, store)
     rows = Core(store, Identity(), providers).run('sessions', {})['sessions']
     assert [r['session_key'] for r in rows] == ['claude:old', 'claude:inactive']
@@ -1106,10 +1108,47 @@ def test_sessions_attach_line_prefers_an_attached_pane(rig, store):
     start(store, tmux_pane='7@42:%1')
     start(store, pid=20, tmux_pane='7@42:%2')
     run.rows = [{'pid': 10, 'sessionId': 'old'}, {'pid': 20, 'sessionId': 'old'}]
-    run.panes = '%1\tfirst pane\t0\t7\t42\n%2\tsecond pane\t1\t7\t42'
+    run.parents.update({10: 5, 5: 1, 20: 6, 6: 1})
+    run.panes = '%1\tfirst pane\t0\t7\t42\t5\n%2\tsecond pane\t1\t7\t42\t6'
     row = Core(store, Identity(), Providers({'claude': adapter}, store)).run('sessions', {})['sessions'][0]
     assert row['command'] == "tmux -L default attach -t '=second pane'"
 
+
+
+@pytest.mark.parametrize('held', [True, False])
+def test_an_inherited_tmux_pane_is_not_where_the_session_runs(rig, store, tmp_path, held):
+    """A Claude process opened from a shell in a tmux pane (a new terminal window started there) inherits TMUX_PANE,
+    so its start record names that pane. The pane counts only when it holds the process: otherwise the session is
+    not in tmux, with no attach line, the second-process note, and no detached hold on a wake."""
+    from kaiusap.adapters.claude import SECOND_PROCESS_NOTE
+    adapter, run, _ = rig
+    inbox = tmp_path / 'inbox'
+    inbox.touch()
+    start(store, socket=str(inbox), tmux_pane='7@42:%1')
+    start(store, pid=20, tmux_pane='7@42:%2')  # a second process with the same leaked pane kind
+    run.rows = [{'pid': 10, 'sessionId': 'old', 'kind': 'interactive', 'cwd': '/fixture'},
+                {'pid': 20, 'sessionId': 'old', 'kind': 'interactive'}]
+    bind(store, adapter)  # selects process 10 for mail
+    # Process 10 runs under a shell in pane %1 only when `held`; otherwise under a terminal app's own shell.
+    run.parents = {10: 5 if held else 8, 5: 1, 8: 1, 20: 9, 9: 1, 1: 0}
+    run.panes = '%1\twork\t0\t7\t42\t5\n%2\tother\t0\t7\t42\t6'  # %2's shell isn't 20's ancestor
+    (store.root / 'settings.json').write_text('{"wake_detached": false}')
+    adapter.reset()
+    status = adapter.status('claude:old')
+    assert status['detached'] is held
+    assert status['reason_code'] == ('detached' if held else None)
+    adapter.reset()
+    row = adapter.where('claude:old')
+    if held:
+        assert row['where'] == 'tmux' and row['note'] is None
+        assert row['tmux_panes'] == [{'pane': '7@42:%1', 'tmux_session': 'work', 'attached': False, 'trusted': None}]
+        assert row['command'] == "tmux -L default attach -t '=work'"
+    else:
+        assert row['where'] == 'not_in_tmux' and row['tmux_panes'] == []
+        assert row['command'] == 'cd /fixture && claude --resume old'
+        assert row['note'] == SECOND_PROCESS_NOTE
+    assert row['detached'] is held
+    assert not any('pane_pid' in pane for pane in row['tmux_panes'])
 
 def test_sessions_resume_line_changes_to_the_directory(rig, store):
     """A Claude session not running: `cd <dir> && claude --resume <id>` when the directory is known."""
@@ -1203,7 +1242,7 @@ def test_claude_whoami_json_through_cli_in_test_order(rig, store, tmp_path, case
         socket_path.unlink()
     elif case == 'detached':
         run.rows[0]['kind'] = 'interactive'
-        run.panes = '%1\twork\t0\t7\t42'
+        run.panes = '%1\twork\t0\t7\t42\t10'
         (store.root / 'settings.json').write_text('{"wake_detached": false}')
     providers = Providers({'claude': adapter}, store)
     stdout, stderr = StringIO(), StringIO()
