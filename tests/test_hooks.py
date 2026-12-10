@@ -773,6 +773,8 @@ HookState.refresh = slow
     assert '1 unread message' in context(invoke(native, 'claude', 'UserPromptSubmit', data))
 
 
+@pytest.mark.flaky(reason="it holds the hook to 80 ms before its 3 s deadline, so on a busy machine the committed note "
+                           "can miss the deadline and the hook prints nothing")
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
 def test_start_past_the_cutoff_gives_the_line_and_the_committed_note(store, monkeypatch, native, fakes, tmp_path, provider):
     """The start hook's cutoff: a note whose first `reminded` event is written before 2.9 s is

@@ -424,9 +424,14 @@ def test_a_running_launcher_is_set_aside_and_keeps_running(tmp_path, machine):
     ctx = context(tmp_path, machine)
     first = build(tmp_path, machine)
     (tmp_path / "sleep.rs").write_text("fn main() { std::thread::sleep(std::time::Duration::from_secs(30)) }")
-    built = START([REAL_RUSTC, "-o", str(first / "launcher.exe"), str(tmp_path / "sleep.rs")],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    assert built.wait(120) == 0
+    # Built in a folder of its own: the fake build left a launcher.pdb that isn't a real debug file, which the
+    # MSVC linker would try to update.
+    (tmp_path / "real").mkdir()
+    built = START([REAL_RUSTC, "-o", str(tmp_path / "real" / "launcher.exe"), str(tmp_path / "sleep.rs")],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    errors = built.communicate(timeout=120)[1]
+    assert built.returncode == 0, errors
+    shutil.copyfile(tmp_path / "real" / "launcher.exe", first / "launcher.exe")
     versions.place_launcher(ctx, first)
     running = START([str(ctx.kaiusap_bin)])
     try:
