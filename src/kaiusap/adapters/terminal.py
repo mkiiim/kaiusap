@@ -91,13 +91,15 @@ class TerminalProcesses:
         return check
 
     def record_pane(self, record):
-        """The pane in a start record, when it is on the running default server and holds the record's process."""
+        """The pane in a start record, when it is on the running default server and holds the record's process.
+        A pane whose check can't be made (`ps` failed or ran out of time) counts as not holding it."""
+        import subprocess
         if not record or not record.get("tmux_pane"):
             return None
         pane = self.panes().get(record["tmux_pane"])
         try:
             return pane if pane and self.holds(record.get("pid"))(pane["pane_pid"]) else None
-        except (OSError, ValueError, TimeoutError) as exc:
+        except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
             self.store.log(f"{self.process_label} pane check for {record['tmux_pane']}: {exc}")
             return None
 

@@ -64,7 +64,6 @@ ALLOWED_BLOCKS = {
     adapters("opencode2.py:OpenCode2Adapter.moved_into", "opencode2.py:OpenCode2Adapter.new_session"),
 }
 ALLOWED_TEXTS = {
-    '#{pid} #{start_time} #{session_name}',
     '); it will be at the next kaiusap call that reaches the daemon.',
     ', which it replaced in this terminal.',
     (": this conversation replaced its session in this terminal, but kaiusap couldn't follow it in time. Ask "
@@ -84,7 +83,6 @@ ALLOWED_TEXTS = {
      'look (whoami, who, inbox, read, help, pause), and those calls are allowed when they get through.'),
     'no confirmation after the notice was sent',
     'no time left to read processes',
-    'non-default tmux server or failed display-message',
     'the session is in a detached tmux session and wake_detached is off',
     ("the socket connection was refused with a permission error, probably by the session's sandbox; use the "
      'kaiusap tools instead'),

@@ -13,6 +13,7 @@ import time
 from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, tmux
 from .shell import bash_verbs
 from .daemon import linux_start_time, time_locale_env, windows_args, windows_facts
+from .terminal import TerminalProcesses
 from ..errors import Error
 from .. import system
 from ..system import run_command
@@ -47,7 +48,6 @@ REASONS = {
     "sandboxed": "the socket connection was refused with a permission error, probably by the session's sandbox; use the kaiusap tools instead",
 }
 PS = re.compile(r"^\s*(\w{3}\s+\w{3}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.*)$")
-PANE_FORMAT = "\t".join(["#{pane_id}", "#{session_name}", "#{session_attached}", "#{pid}", "#{start_time}"])
 COPY = "This conversation has no handle; if it is a copy of another one, the original keeps its handle."
 # The title Claude gives a /branch copy, after the start hook (seen on 2.1.330: "<title> (Branch 4)"). It isn't a
 # name the user typed.
@@ -78,7 +78,8 @@ def teammate(args):
 
 
 # `sessions`' warning for a resume of a session still running in a terminal (added 2026-11-10 18:09 EST).
-SECOND_PROCESS_NOTE = "Still open in another terminal: this opens the same session in a second process."
+SECOND_PROCESS_NOTE = ("Still open in another terminal: this opens the same session in a second process, "
+                       "which may not see new turns in the other process.")
 
 def app_bundle(command):
     """The outermost .app bundle a program path sits in, or None."""
@@ -124,8 +125,9 @@ def interrupted(line):
     return any(isinstance(text, str) and text.startswith(INTERRUPT) for text in texts)
 
 
-class ClaudeAdapter:
+class ClaudeAdapter(TerminalProcesses):
     provider = "claude"
+    process_label = "Claude"  # in log lines (adapters/terminal.py)
     delivers = True
     harness_maker = "anthropic"  # as `sessions` shows it
     session_variable = "CLAUDE_CODE_SESSION_ID"
@@ -230,6 +232,7 @@ class ClaudeAdapter:
             self._listing = None
         self._processes = {}
         self._panes = None
+        self._parents = None
         self._deadline = None
 
     def finish(self, catch_up=True):
@@ -400,7 +403,6 @@ class ClaudeAdapter:
                 event["record"]["source"] = "cwd"
                 event["file"] = "sessions/starts.jsonl"
             return event
-        import subprocess
         source = payload.get("source")
         if not isinstance(source, str) or source not in SOURCES:
             # An unrecognised source: identified, so the hook gives the session line, but no record.
@@ -420,15 +422,7 @@ class ClaudeAdapter:
                      host_session_id=self.environ.get("CLAUDE_CODE_HOST_SESSION_ID") or None,
                      host_version=self.environ.get("CLAUDE_CODE_DESKTOP_APP_VERSION") or None)
         if self.environ.get("TMUX_PANE") and self.environ.get("TMUX"):
-            try:
-                code, out = self.run(["tmux", "-L", "default", "display-message", "-p", "-t", self.environ["TMUX_PANE"],
-                                      "#{pid} #{start_time} #{session_name}"], self.limit(2), None)
-                server, started, session = out.strip().split(" ", 2)
-                if code or server != self.environ["TMUX"].rsplit(",", 2)[1]:
-                    raise ValueError("non-default tmux server or failed display-message")
-                event.update(tmux_pane=f"{server}@{started}:{self.environ['TMUX_PANE']}", tmux_session=session)
-            except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
-                self.store.log(f"Claude start pane unavailable: {exc}")
+            self.pane_key(event, self.environ["TMUX_PANE"])
         event["record"] = {k: event[k] for k in ("provider", "session_id", "session_key", "source", "cwd", "at", "pid",
                                                        "process_started_at", "socket", "teammate", "tmux_pane", "transcript",
                                                        "entrypoint", "host_session_id", "host_version")}
@@ -503,25 +497,6 @@ class ClaudeAdapter:
             return self.index(session_id)
         return None
 
-    def panes(self):
-        import subprocess
-        if self._panes is None:
-            self._panes = {}
-            if windows_facts(self.run):
-                return self._panes
-            try:
-                code, out = self.run(["tmux", "-L", "default", "list-panes", "-a", "-F", PANE_FORMAT], self.limit(2), None)
-                if not code:
-                    for line in out.splitlines():
-                        fields = line.split("\t")
-                        if len(fields) == 5:
-                            pane, session, attached, pid, started = fields
-                            key = f"{pid}@{started}:{pane}"
-                            self._panes[key] = {"pane": key, "tmux_session": session, "attached": attached not in {"", "0"}, "trusted": None}
-            except (OSError, subprocess.TimeoutExpired, ValueError):
-                pass
-        return self._panes
-
     def unlisted(self, listing):
         listed_pids = {r.get("pid") for r in listing}
         latest = {}
@@ -570,8 +545,11 @@ class ClaudeAdapter:
         else:
             record = records.get(pid)
         result.update(entry=entry, record=record)
-        if entry.get("kind") != "background" and record and record.get("tmux_pane"):
-            pane = self.panes().get(record["tmux_pane"])
+        # A start record's pane comes from TMUX_PANE, which a process can inherit without running in that pane
+        # (a window or a background worker opened from a shell in it): the pane counts only when it holds the
+        # process. A session the listing marks background ignores its record's pane.
+        if entry.get("kind") != "background":
+            pane = self.record_pane(record)
             if pane:
                 result["panes"] = [pane]
                 result["detached"] = not pane["attached"]
@@ -709,10 +687,11 @@ class ClaudeAdapter:
                 continue
             process = self.process(candidate["pid"])
             latest = self.latest_process(candidate["pid"], process[0]) if process else None
-            if latest and latest["session_key"] == session_key and latest.get("tmux_pane"):
-                pane = self.panes().get(latest["tmux_pane"])
+            if latest and latest["session_key"] == session_key:
+                pane = self.record_pane(latest)
                 if pane and pane not in panes:
                     panes.append(pane)
+        panes = [{k: v for k, v in p.items() if k != "pane_pid"} for p in panes]
         if not entry:
             entry = next(iter(entries), {})
         where = "unknown" if status["reason_code"] == "listing_failed" else (
@@ -907,35 +886,6 @@ class ClaudeAdapter:
         except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
             self.store.log(f"Claude retirement at once skipped: {type(exc).__name__}: {exc}")
             return []
-
-    def holds(self, pid):
-        """The pane check for a Claude process: a function of the pane's process id, true only when that
-        process is `pid` or one of its ancestors, from one `ps -A -o pid=,ppid=` call. A start record's pane
-        comes from TMUX_PANE, which a background worker can inherit from the shell that dispatched it.
-        With no pid, no pane holds it."""
-        def check(pane_pid):
-            if type(pid) is not int or pid <= 0:
-                return False
-            if windows_facts(self.run):
-                parents = {child: row[0] for child, row in (system.processes() or {}).items()}
-            else:
-                code, out = self.run(["ps", "-A", "-o", "pid=,ppid="], self.limit(2), None)
-                if code:
-                    raise ValueError(f"ps exited {code}")
-                parents = {}
-                for line in out.splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                        parents[int(parts[0])] = int(parts[1])
-            target, current = int(pane_pid), pid
-            for _ in range(64):
-                if current == target:
-                    return True
-                if current not in parents or current <= 1:
-                    return False
-                current = parents[current]
-            return False
-        return check
 
     def name_window(self, pane, pid):
         """The window name for the pane in a start record, when the pane holds the process `pid`; never fails anything."""
