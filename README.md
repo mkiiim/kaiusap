@@ -19,6 +19,13 @@ I built kAIusap because I was tired of copying and pasting between AI sessions t
 
 Incoming messages will wake an idle session. kAIusap provides message inboxes for recipients that can't be woken. When you next open one, kAIusap tells it that it has unread messages, or you can just tell it to check its inbox.
 
+> To see it all at once, the [kAIusap map](https://github.com/mkiiim/kaiusap-map), a companion project, draws your sessions, their handles, and the messages between them in a browser, and opens any session where it runs.
+>
+> <picture>
+>   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/map-still-dark.png">
+>   <img src="docs/assets/map-still.png" width="400" alt="The kAIusap map: backend-eng, frontend-dev, and qa-tester in one repository, with a message in flight, a reply owed, and qa-tester's details open">
+> </picture>
+
 ## Works with
 
 |  | macOS | Linux, including WSL | Windows (beta) |
