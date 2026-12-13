@@ -37,11 +37,11 @@ def lstart(delta):
 class Plugin:
     """A fake of the plugin's socket: one request line per connection, one answer line. `touched` are
     the sessions this process has seen; `refuse` makes a notice answer `refused`; `activity` is the answer to an
-    `activity` line, by default an older plugin's `unknown_request`."""
+    `activity` line and `tasks` to a `tasks` line, by default an older plugin's `unknown_request`."""
 
     def __init__(self, path, touched, title=None):
         self.path, self.touched, self.title, self.refuse = path, set(touched), title, None
-        self.activity = {"ok": False, "code": "unknown_request"}
+        self.activity = self.tasks = {"ok": False, "code": "unknown_request"}
         self.requests = []
         Path(path).unlink(missing_ok=True)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -56,6 +56,8 @@ class Plugin:
             return {"ok": False, "code": "refused", "message": self.refuse}
         if request["type"] == "activity":
             return self.activity
+        if request["type"] == "tasks":
+            return self.tasks
         if request["type"] == "rename":
             self.title = request["name"]
         if request["type"] == "session":
@@ -197,10 +199,10 @@ def test_a_prompt_writes_a_prompt_record_with_the_pid_and_a_notice_writes_none(m
 def test_a_child_session_records_a_subagent_start_says_nothing_and_writes_no_prompt(machine):
     assert machine.hook("session.start", agent=CHILD) is None
     [record] = machine.starts()
-    assert list(record) == ["at", "provider", "session_id", "session_key", "source", "agent_id", "cwd", "pid",
-                            "process_started_at", "socket", "tmux_pane"]
-    assert (record["source"], record["session_id"], record["agent_id"], record["session_key"]) == (
-        "subagent", ROOT, CHILD, f"opencode:{ROOT}/{CHILD}")
+    assert list(record) == ["at", "provider", "session_id", "session_key", "source", "agent_id", "parent_id", "cwd",
+                            "pid", "process_started_at", "socket", "tmux_pane"]
+    assert (record["source"], record["session_id"], record["agent_id"], record["parent_id"], record["session_key"]) == (
+        "subagent", ROOT, CHILD, ROOT, f"opencode:{ROOT}/{CHILD}")
     assert machine.hook("chat.message", agent=CHILD) is None
     assert machine.prompts() == []
 
@@ -553,3 +555,107 @@ def test_new_after_a_session_with_no_handle_says_and_writes_nothing(machine):
     from kaiusap.model import PERSONAS
     assert list(machine.store.rows(PERSONAS)) == []
     assert told(output) == SESSION_LINE and "toast" not in output["hookSpecificOutput"]
+
+
+# ----- spawned agents' rows: child sessions ----------------------------------------------------------------------
+
+GRANDCHILD = "ses_dddddddddddddddddddddddddddd"
+OLD_CHILD = "ses_eeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+
+def test_spawned_rows_are_the_child_sessions_from_their_start_records(machine):
+    plugin = machine.serve({ROOT, CHILD, GRANDCHILD})
+    plugin.activity = {"ok": True, "sessions": {ROOT: "busy", GRANDCHILD: "busy"},
+                       "requests": [request("question", GRANDCHILD, "running")]}
+    machine.hook("session.start")
+    # A record from before records named the parent: its child is placed under the session.
+    machine.store.start({"at": "2026-12-11T09:00:00.000000Z", "provider": "opencode", "session_id": ROOT,
+                         "session_key": f"opencode:{ROOT}/{OLD_CHILD}", "source": "subagent", "agent_id": OLD_CHILD,
+                         "cwd": "/work", "pid": machine.pid, "process_started_at": None, "socket": None, "tmux_pane": None})
+    machine.hook("session.start", agent=CHILD)
+    machine.hook("session.start", agent=GRANDCHILD, parent_id=CHILD)
+    machine.hook("session.start", agent=CHILD)  # a second record of the same child: its first start counts
+    code, result = machine.cli("sessions")
+    assert code == 0
+    keys = [row["session_key"] for row in result["sessions"]]
+    root = f"opencode:{ROOT}"
+    assert keys[keys.index(root):keys.index(root) + 4] == [root, f"{root}/{GRANDCHILD}", f"{root}/{CHILD}", f"{root}/{OLD_CHILD}"]
+    rows = {row["session_key"]: row for row in result["sessions"]}
+    child, grandchild, old = rows[f"{root}/{CHILD}"], rows[f"{root}/{GRANDCHILD}"], rows[f"{root}/{OLD_CHILD}"]
+    assert (child["spawned_by"], grandchild["spawned_by"], old["spawned_by"]) == (root, f"{root}/{CHILD}", root)
+    first = next(r for r in machine.starts() if r.get("agent_id") == CHILD)
+    assert child["started_at"] == first["at"][:23] + "Z" and child["cwd"] == "/work"
+    assert (child["kind"], child["label"], child["ended_at"], child["handle"], child["where"]) == (None, None, None, None, None)
+    # Each child's own activity, from the session's one `activity` answer: an idle child has no status.
+    assert (grandchild["activity"]["state"], grandchild["activity"]["waiting_on"]) == ("blocked", ["user_input"])
+    assert child["activity"]["state"] == "idle" and rows[root]["activity"]["state"] == "blocked"
+    assert sum(r == {"type": "activity", "session_id": ROOT} for r in plugin.requests) == 1
+    assert all(not rows[key]["can_send"] and not rows[key]["can_hold_handle"] for key in keys if rows[key]["spawned_by"])
+
+
+def test_a_childs_activity_is_null_when_the_plugin_cant_say(machine):
+    machine.serve({ROOT, CHILD})  # an older plugin: unknown_request
+    machine.hook("session.start")
+    machine.hook("session.start", agent=CHILD)
+    code, result = machine.cli("sessions")
+    [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}/{CHILD}"]
+    assert row["activity"] is None
+
+
+def spawned_child(machine, tasks):
+    """The child's row, with the plugin giving `tasks`, and the plugin."""
+    plugin = machine.serve({ROOT, CHILD})
+    plugin.tasks = tasks
+    machine.hook("session.start")
+    machine.hook("session.start", agent=CHILD)
+    code, result = machine.cli("sessions")
+    assert code == 0
+    [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}/{CHILD}"]
+    return row, plugin
+
+
+def task_run(status, **last):
+    return {"status": status, "background": False, "interrupted": False, "error": None, "at": None, **last}
+
+
+ENDED = 1765533600123  # 2025-12-12T10:00:00.123Z
+
+
+@pytest.mark.parametrize("last, expected", [
+    (task_run("running"), None),
+    (task_run("completed", at=ENDED), "completed"),
+    (task_run("completed", at=ENDED, background=True), None),  # only launched: its notice tells the end
+    (task_run("error", at=ENDED, error=f"Subagent failed (task_id: {CHILD}): the model refused"), "failed"),
+    (task_run("error", at=ENDED), "failed"),
+    (task_run("error", at=ENDED, error="Tool execution aborted", interrupted=True), "stopped"),
+    (task_run("error", at=ENDED, error="Tool execution aborted", interrupted=True, background=True), "stopped"),
+    (task_run("error", at=ENDED, error="Task cancelled"), "stopped"),
+    (task_run("error", at=ENDED, error="Cancelled"), "stopped"),
+    (task_run("error", at=ENDED, error=f"Subagent failed (task_id: {CHILD}): Aborted"), "stopped"),
+    (task_run("new", at=ENDED), None),
+    ("not an object", None),
+])
+def test_a_childs_kind_label_and_end_are_its_task_calls(machine, last, expected):
+    row, plugin = spawned_child(machine, {"ok": True, "tasks": {CHILD: {"kind": "explore", "label": "look around", "last": last}}})
+    assert (row["kind"], row["label"], row["end_status"]) == ("explore", "look around", expected)
+    assert row["ended_at"] == ("2025-12-12T10:00:00.123Z" if expected else None)
+    assert [r for r in plugin.requests if r["type"] == "tasks"] == [{"type": "tasks", "session_id": ROOT, "children": [CHILD]}]
+
+
+@pytest.mark.parametrize("tasks", [
+    {"ok": False, "code": "unknown_request"},  # an older plugin
+    {"ok": False, "code": "refused", "message": "m"}, {"ok": True}, {"ok": True, "tasks": []}, {"ok": True, "tasks": {}},
+    {"ok": True, "tasks": {CHILD: None}}])
+def test_a_childs_task_facts_are_null_when_the_plugin_cant_say(machine, tasks):
+    row, _ = spawned_child(machine, tasks)
+    assert [row[field] for field in ("kind", "label", "ended_at", "end_status")] == [None] * 4
+
+
+def test_a_session_that_isnt_live_lists_no_child_sessions(machine):
+    machine.hook("session.start", pid=OTHER_PID)
+    machine.hook("session.start", agent=CHILD, pid=OTHER_PID)
+    take(machine, pid=OTHER_PID)
+    del machine.alive[OTHER_PID]
+    machine.write_ps()
+    code, result = machine.cli("sessions")
+    assert not any(row["spawned_by"] for row in result["sessions"])

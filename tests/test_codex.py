@@ -2648,3 +2648,125 @@ def test_checklist_a_clear_after_a_thread_with_no_handle_says_nothing_and_contin
     replaced_in(world, T1)  # T1 held no handle
     assert world.start(T2, "clear") == ""
     assert [row for row in world.store.rows(PERSONAS) if row.get("continues")] == []
+
+
+# ----- spawned agents' rows: child threads ----------------------------------------------------------------------
+
+C1 = "019a1b2c-c111-7000-8000-00000000c001"
+C2 = "019a1b2c-c222-7000-8000-00000000c002"
+C3 = "019a1b2c-c333-7000-8000-00000000c003"
+
+
+def child_rollout(tmp_path, child, parent, started, own, role=None, nickname=None, path_name="/root/task"):
+    """A child thread's rollout file, as Codex 0.174.0 writes one: its own `session_meta` first, then the copy of
+    its parent's history (the parent's `session_meta` and a turn aborted at the copy's end), then its own lines
+    from ordinal 5 on. `own` is a list of (seconds, event type)."""
+    def line(ordinal, kind, payload, seconds=0):
+        return {"timestamp": f"2026-12-10T09:48:{seconds:02d}.000Z", "ordinal": ordinal, "type": kind, "payload": payload}
+    spawn = {"parent_thread_id": parent, "depth": 1, "agent_path": path_name, "agent_nickname": nickname, "agent_role": role}
+    lines = [line(0, "session_meta", {"id": child, "session_id": T1, "parent_thread_id": parent, "forked_from_id": parent,
+                                      "timestamp": f"2026-12-10T09:48:{started:02d}.000Z", "cwd": "/fixture/child",
+                                      "source": {"subagent": {"thread_spawn": spawn}}, "thread_source": "subagent",
+                                      "agent_nickname": nickname, "agent_path": path_name, "agent_role": role,
+                                      "subagent_history_start_ordinal": 4}),
+             line(1, "session_meta", {"id": parent, "session_id": T1, "timestamp": "2026-12-10T09:48:00.000Z", "cwd": "/fixture"}),
+             line(2, "event_msg", {"type": "task_started"}),
+             token_count("2026-12-10T09:48:00.000Z", 99999) | {"ordinal": 2},  # the parent's, copied
+             line(3, "event_msg", {"type": "turn_aborted"}, 1)]
+    lines += [line(4 + n, "event_msg", {"type": kind}, seconds) for n, (seconds, kind) in enumerate(own)]
+    path = tmp_path / f"rollout-2026-12-10T09-48-{started:02d}-{child}.jsonl"
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return str(path)
+
+
+def subagent_start(store, child, root=T1):
+    store.start({"at": now(), "provider": "codex", "session_id": root, "session_key": f"codex:{root}/{child}",
+                 "source": "subagent", "agent_id": child, "cwd": "/fixture"})
+
+
+def test_spawned_rows_are_the_child_threads_with_their_own_facts(store, providers, adapter, daemon, tmp_path):
+    start(store, T1)
+    # C1 finished; C2, its child, still runs and is waiting on an approval; C3 has no start record, but is loaded.
+    subagent_start(store, C1)
+    subagent_start(store, C2)
+    daemon.threads[C1] = {"parentThreadId": T1, "status": {"type": "notLoaded"},
+                          "path": child_rollout(tmp_path, C1, T1, 10, [(11, "task_started"), (12, "task_complete")],
+                                                role="explorer", nickname="Avicenna")}
+    daemon.threads[C2] = {"parentThreadId": C1, "status": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+                          "path": child_rollout(tmp_path, C2, C1, 20, [(21, "task_started"), (22, "task_complete"),
+                                                                       (23, "task_started")])}
+    daemon.threads[C3] = {"parentThreadId": T1, "path": child_rollout(tmp_path, C3, T1, 30, [])}
+    daemon.loaded += [C2, C3]
+    with open(daemon.threads[C3]["path"], "a") as file:
+        file.write(json.dumps(token_count("2026-12-10T09:48:31Z", 1234)) + "\n")
+    key = f"codex:{T1}"
+    rows = adapter.spawned(key)
+    assert [row["session_key"] for row in rows] == [f"{key}/{C3}", f"{key}/{C2}", f"{key}/{C1}"]
+    by = {row["session_key"].rsplit("/", 1)[1]: row for row in rows}
+    assert {field: by[C1][field] for field in ("spawned_by", "kind", "label", "started_at", "ended_at", "cwd", "activity", "context")} == {
+        "spawned_by": key, "kind": "explorer", "label": "Avicenna", "started_at": "2026-12-10T09:48:10.000Z",
+        "ended_at": "2026-12-10T09:48:12.000Z", "cwd": "/fixture/child", "activity": None, "context": None}
+    assert (by[C2]["spawned_by"], by[C2]["label"], by[C2]["ended_at"]) == (f"{key}/{C1}", "/root/task", None)
+    assert (by[C1]["end_status"], by[C2]["end_status"]) == ("completed", None)
+    assert (by[C2]["activity"]["state"], by[C2]["activity"]["waiting_on"]) == ("blocked", ["approval"])
+    # C3 has no turn of its own yet; the turn aborted at the copy's end is its parent's.
+    assert (by[C3]["ended_at"], by[C3]["activity"]["state"], by[C3]["context"]["used"]) == (None, "idle", 1234)
+    assert adapter.spawned(f"{key}/{C1}") == []
+    # Through `sessions`: child threads are spawned rows now, not top-level ones.
+    adapter.reset()
+    connections, lists = daemon.connections, sum(r.get("method") == "thread/loaded/list" for r in daemon.requests)
+    result = core(store, providers, T1).run("sessions", {})
+    # Each row's liveness reuses what the call already read: one connection, one listing of the loaded threads.
+    assert daemon.connections - connections == 1
+    assert sum(r.get("method") == "thread/loaded/list" for r in daemon.requests) - lists == 1
+    spawned = [row for row in result["sessions"] if row["spawned_by"]]
+    assert [row["session_key"] for row in spawned] == [row["session_key"] for row in rows]
+    assert all(row["where"] is None and row["command"] is None and row["can_be_woken"] is False for row in spawned)
+    assert not any(row["session_key"] in {f"codex:{C1}", f"codex:{C2}", f"codex:{C3}"} for row in result["sessions"])
+
+
+def test_spawned_rows_of_a_thread_that_isnt_live_arent_read(store, providers, adapter, daemon, tmp_path):
+    start(store, T3)
+    subagent_start(store, C1, root=T3)
+    daemon.threads[C1] = {"parentThreadId": T3, "path": child_rollout(tmp_path, C1, T3, 10, [])}
+    rows = {row["session_key"] for row in core(store, providers, T1).run("sessions", {})["sessions"]}
+    assert f"codex:{T3}/{C1}" not in rows
+
+
+def test_spawned_rows_skip_a_child_the_daemon_doesnt_know_and_a_file_not_its_own(store, adapter, daemon, tmp_path):
+    subagent_start(store, C1)  # thread/read: not found
+    subagent_start(store, C2)
+    path = child_rollout(tmp_path, C2, T1, 10, [])
+    daemon.threads[C2] = {"parentThreadId": T1, "path": path.replace(C2, C3)}  # another thread's file
+    child_rollout(tmp_path, C3, T1, 10, [])
+    assert adapter.spawned(f"codex:{T1}") == []
+
+
+def test_a_failed_read_of_the_children_is_no_rows_with_a_warning(store, adapter, daemon):
+    subagent_start(store, C1)
+    daemon.read = "drop"
+    store.warnings.clear()
+    assert adapter.spawned(f"codex:{T1}") == []
+    assert any(C1 not in warning and T1 in warning for warning in store.warnings)
+
+
+@pytest.mark.parametrize("end, expected", [
+    ({"type": "task_complete", "last_agent_message": "done"}, "completed"),
+    ({"type": "task_complete", "error": None}, "completed"),
+    ({"type": "task_complete", "error": {"message": "m"}}, "failed"),
+    ({"type": "turn_aborted", "reason": "interrupted"}, "stopped"),
+    ({"type": "turn_aborted", "reason": "interrupted", "error": {"message": "m"}}, "stopped"),
+    ({"type": "turn_aborted", "reason": "budget_limited"}, "stopped"),
+    ({"type": "turn_aborted", "reason": "replaced"}, "stopped"),
+    ({"type": "turn_aborted", "reason": "review_ended"}, None),
+    ({"type": "turn_aborted", "reason": "new_reason"}, None),
+    ({"type": "turn_aborted"}, None),
+])
+def test_a_child_threads_end_status_is_its_newest_turns(adapter, tmp_path, end, expected):
+    path = tmp_path / "rollout.jsonl"
+    lines = [{"timestamp": f"2026-12-10T09:48:{n:02d}.000Z", "ordinal": 5 + n, "type": "event_msg", "payload": payload}
+             for n, payload in enumerate([{"type": "task_started"}, end, {"type": "token_count"}, {"type": "task_started"}])]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines[:3]))
+    assert adapter.turn_ended(str(path), 5) == ("2026-12-10T09:48:01.000Z", expected)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))  # given more work: no end
+    assert adapter.turn_ended(str(path), 5) == (None, None)

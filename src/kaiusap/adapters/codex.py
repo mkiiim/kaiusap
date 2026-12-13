@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, text_or_none, tmux
 from .daemon import (Daemon, DaemonError, Deadline, RpcError, TURN_LIMIT, find_daemon, linux_start_time,
                      time_locale_env, windows_args, windows_facts)
 from ..errors import Error
@@ -183,6 +183,11 @@ def merged_lines(old, new):
 JOIN_NOTE = "Still open elsewhere: this attaches a second terminal to the same session, in the same process."
 UNKNOWN_NOTE = ("kaiusap can't tell whether this session is open somewhere: "
                 "this could open the same session in a second process.")
+
+# A child thread's `turn_aborted` reasons, as `end_status`: the turn was cut off, not failed (read in Codex 0.177.3's
+# source). `review_ended`, and any reason not known here, has no status: how such a turn ended wasn't established.
+ABORT_STATUSES = {"interrupted": "stopped", "budget_limited": "stopped", "replaced": "stopped"}
+
 
 class Pane:
     def __init__(self, fields):
@@ -1173,10 +1178,8 @@ class CodexAdapter:
         return self.daemon_version() if thread in (loaded or ()) else None
 
     def activity(self, session_key):
-        """The thread's `status` in the `thread/read` `context` also makes (one read per call): `idle` is
-        idle; `active` is working, or blocked with its known wait flags; `systemError` is error; `notLoaded`, any
-        other answer, or a failed read is None."""
-        from . import activity_reading
+        """The thread's `status` in the `thread/read` `context` also makes (one read per call), as
+        `thread_activity` reads it; None when the read fails."""
         thread = self.thread_of(session_key)
         if not thread:
             return None
@@ -1184,6 +1187,13 @@ class CodexAdapter:
             info = self.thread(thread)
         except (DaemonError, RpcError, OSError, ValueError, TimeoutError, Error):
             return None
+        return self.thread_activity(info)
+
+    @staticmethod
+    def thread_activity(info):
+        """A `thread/read` answer's `status`: `idle` is idle; `active` is working, or blocked with its known wait
+        flags; `systemError` is error; `notLoaded` or any other answer is None."""
+        from . import activity_reading
         status = info.get("status") if isinstance(info, dict) else None
         kind = status.get("type") if isinstance(status, dict) else None
         if kind == "idle":
@@ -1197,19 +1207,28 @@ class CodexAdapter:
 
     def context(self, session_key):
         """The context use of the thread's latest turn, from the end of its rollout file (`thread/read`'s
-        `path`): the latest `token_count` event's `last_token_usage.total_tokens` (Codex's own
-        `tokens_in_context_window`) and `model_context_window`, the limit; the model from `thread/read`, else
-        the latest `turn_context`. None when the daemon can't be read or no `token_count` with usage is found."""
+        `path`), as `thread_context` reads it. None when the daemon can't be read."""
         thread = self.thread_of(session_key)
         try:
             info = self.thread(thread)
         except (DaemonError, RpcError):
             return None
+        return self.thread_context(info)
+
+    @staticmethod
+    def thread_context(info, start=None):
+        """From the end of a `thread/read` answer's rollout file: the latest `token_count` event's
+        `last_token_usage.total_tokens` (Codex's own `tokens_in_context_window`) and `model_context_window`, the
+        limit; the model from `thread/read`, else the latest `turn_context`. With `start`, a child thread's first
+        ordinal of its own, lines copied from its parent's history before it don't count. None when no
+        `token_count` with usage is found."""
         path, model = info.get("path"), info.get("model")
         if not isinstance(path, str):
             return None
         found = None
         for line in tail_records(path):
+            if type(start) is int and type(line.get("ordinal")) is int and line["ordinal"] < start:
+                break
             payload = line.get("payload") if isinstance(line.get("payload"), dict) else {}
             if found is None and line.get("type") == "event_msg" and payload.get("type") == "token_count":
                 usage = payload.get("info") if isinstance(payload.get("info"), dict) else {}
@@ -1221,6 +1240,110 @@ class CodexAdapter:
             if found and isinstance(model, str):
                 break
         return context_use(found[0], found[1], model, found[2]) if found else None
+
+    def spawned(self, session_key):
+        """The child threads a live top-level thread spawned, at any depth, newest first, at most the newest ten:
+        those its `SubagentStart` records name under it, and any loaded thread whose `parentThreadId` chain
+        reaches it. Each from its own rollout file (`thread/read`'s `path`), whose first `session_meta` is the
+        child's own (a child's file copies its parent's history, the parent's `session_meta` included): its
+        parent, `agent_role` as `kind`, `agent_nickname` (else `agent_path`) as `label`, its start, and `cwd`.
+        It ended at its newest turn end (`task_complete` or `turn_aborted`) of its own, after
+        `subagent_history_start_ordinal`, when no `task_started` follows; that end gives `end_status` too. `activity` is the child's
+        `thread/read` status, `context` its own latest `token_count`. A failed read is no rows, with a warning."""
+        if not session_key or "/" in session_key:
+            return []
+        root = self.thread_of(session_key)
+        try:
+            return self.children(root, session_key)
+        except (DaemonError, RpcError, OSError, ValueError, TimeoutError, Error) as exc:
+            detail = exc.detail if isinstance(exc, DaemonError) else exc.message if isinstance(exc, RpcError) else exc
+            self.store.warnings.append(f"The child threads of Codex thread {root} couldn't be read: {detail}")
+            return []
+
+    def children(self, root, session_key):
+        from . import newest_spawned
+        ids = [row["agent_id"] for row in self.store.rows("sessions/starts.jsonl", reverse=True)
+               if row.get("provider") == "codex" and row.get("source") == "subagent" and row.get("session_id") == root
+               and isinstance(row.get("agent_id"), str) and row["agent_id"]]
+        try:
+            loaded = self.loaded()
+        except DaemonError:
+            loaded = []
+        for thread in loaded:
+            if thread != root and thread not in ids:
+                try:
+                    if self.thread(thread).get("parentThreadId") and self.root_of(thread) == root:
+                        ids.append(thread)
+                except (DaemonError, RpcError):
+                    continue
+        found = []
+        for child in dict.fromkeys(ids):
+            if child == root:
+                continue
+            try:
+                info = self.thread(child)
+            except RpcError:
+                continue  # the daemon doesn't know this thread
+            row = self.child_row(root, session_key, child, info)
+            if row:
+                found.append(row)
+        kept = newest_spawned(found, session_key)
+        for row in kept:
+            info, start = row.pop("info"), row.pop("start")
+            row["activity"] = self.thread_activity(info)
+            row["context"] = self.thread_context(info, start)
+        return kept
+
+    def child_row(self, root, session_key, child, info):
+        """A child thread's spawned row from its rollout file, or None when the file has no `session_meta` of the
+        child's own."""
+        from . import head_records, utc_time
+        path = info.get("path") if isinstance(info, dict) else None
+        if not isinstance(path, str):
+            return None
+        meta = next(iter(head_records(path, needle=b'"session_meta"')), None)
+        payload = meta.get("payload") if isinstance(meta, dict) and meta.get("type") == "session_meta" else None
+        if not isinstance(payload, dict) or payload.get("id") != child:
+            return None
+        source = payload.get("source")
+        spawn = source.get("subagent") if isinstance(source, dict) else None
+        spawn = spawn.get("thread_spawn") if isinstance(spawn, dict) else None
+        spawn = spawn if isinstance(spawn, dict) else {}
+
+        def field(name):
+            return text_or_none(payload.get(name, spawn.get(name)))
+
+        parent = field("parent_thread_id") or info.get("parentThreadId")
+        start = payload.get("subagent_history_start_ordinal")
+        ended_at, end_status = self.turn_ended(path, start)
+        return {"session_key": f"codex:{root}/{child}",
+                "spawned_by": session_key if not isinstance(parent, str) or parent == root else f"codex:{root}/{parent}",
+                "kind": field("agent_role"), "label": field("agent_nickname") or field("agent_path"),
+                "started_at": utc_time(payload.get("timestamp")) or utc_time(meta.get("timestamp")),
+                "ended_at": ended_at, "end_status": end_status, "cwd": field("cwd"), "info": info, "start": start}
+
+    @staticmethod
+    def turn_ended(path, start):
+        """When and how a child thread's newest turn of its own ended, (None, None) while a turn runs
+        (`task_started` is newer) or none of its own is found. `task_complete` is `completed`, or `failed` when it
+        carries an `error`; `turn_aborted` goes by its `reason` (ABORT_STATUSES), whatever error it carries, which
+        only says why it was interrupted. Lines before `start` were copied from its parent's history."""
+        from . import utc_time
+        for line in tail_records(path):
+            if type(start) is int and type(line.get("ordinal")) is int and line["ordinal"] < start:
+                return None, None
+            payload = line.get("payload") if isinstance(line.get("payload"), dict) else {}
+            kind = payload.get("type")
+            if line.get("type") != "event_msg" or kind not in {"task_started", "task_complete", "turn_aborted"}:
+                continue
+            if kind == "task_started":
+                return None, None
+            if kind == "task_complete":
+                status = "completed" if payload.get("error") is None else "failed"
+            else:
+                status = ABORT_STATUSES.get(text_or_none(payload.get("reason")))
+            return utc_time(line.get("timestamp")), status
+        return None, None
 
     def tmux_start(self, event):
         """The start hook's tmux work, on every source: the window rule for a trusted pane showing the thread; on

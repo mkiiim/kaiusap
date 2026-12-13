@@ -73,10 +73,10 @@ BUN = bun()
 POPEN = subprocess.Popen
 
 
-@pytest.mark.skipif(BUN is None, reason="no OpenCode executable to run the plugin under")
-def test_a_long_reply_arrives_whole_and_context_names_only_the_models_used(tmp_path):
+def run_harness(tmp_path, harness):
+    """Run a harness script against the real plugin: the JSON object it prints last."""
     script = tmp_path / "harness.ts"
-    script.write_text(HARNESS.replace("PLUGIN", str(PLUGIN)))
+    script.write_text(harness.replace("PLUGIN", str(PLUGIN)))
     runtime = tmp_path / "run"
     runtime.mkdir(mode=0o700)
     env = {"BUN_BE_BUN": "1", "HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime),
@@ -91,6 +91,12 @@ def test_a_long_reply_arrives_whole_and_context_names_only_the_models_used(tmp_p
     assert process.returncode == 0, err
     found = json.loads(out.strip().splitlines()[-1])
     assert not found.get("timed_out"), "a socket reply never ended"
+    return found
+
+
+@pytest.mark.skipif(BUN is None, reason="no OpenCode executable to run the plugin under")
+def test_a_long_reply_arrives_whole_and_context_names_only_the_models_used(tmp_path):
+    found = run_harness(tmp_path, HARNESS)
     assert found["session"] is True and found["session_length"] > 200_000  # the whole reply, past any one write
     assert found["context"]["ok"] is True
     assert found["context"]["limits"] == {"google/gemini-3.8-flash": 1048576}  # only the model the messages used
@@ -179,22 +185,7 @@ process.exit(0)
 
 @pytest.mark.skipif(BUN is None, reason="no OpenCode executable to run the plugin under")
 def test_activity_reports_opencodes_own_state_for_the_session_and_its_subagents(tmp_path):
-    script = tmp_path / "harness.ts"
-    script.write_text(ACTIVITY_HARNESS.replace("PLUGIN", str(PLUGIN)))
-    runtime = tmp_path / "run"
-    runtime.mkdir(mode=0o700)
-    env = {"BUN_BE_BUN": "1", "HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime),
-           "KAIUSAP_HOME": str(tmp_path / "home"), "OPENCODE_PID": str(os.getpid())}
-    with POPEN([BUN, "run", str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-               cwd=tmp_path) as process:
-        try:
-            out, err = process.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            out, err = process.communicate()
-    assert process.returncode == 0, err
-    found = json.loads(out.strip().splitlines()[-1])
-    assert not found.get("timed_out"), "a socket reply never ended"
+    found = run_harness(tmp_path, ACTIVITY_HARNESS)
     facts = {name: (a.get("sessions"), a.get("requests")) if a.get("ok") else a.get("code") for name, a in found.items()}
     perm = lambda session, call: {"kind": "permission", "session_id": session, "tool_call": call}
     ask = lambda session, call: {"kind": "question", "session_id": session, "tool_call": call}
@@ -216,3 +207,68 @@ def test_activity_reports_opencodes_own_state_for_the_session_and_its_subagents(
         "failed_read": "refused",
         "not_live": "not_live",
     }
+
+
+# The plugin's `tasks` answer: what the messages of each child's immediate parent say of it, with no verdict. ROOT ran
+# every child but GRANDCHILD, which CHILD ran.
+TASKS_HARNESS = ACTIVITY_HARNESS.split("const ROOT =")[0] + r'''
+const ROOT = "ses_root", CHILD = "ses_child", GRANDCHILD = "ses_grandchild", BACK = "ses_back", FAILED = "ses_failed"
+const QUIET = "ses_quiet", OTHER = "ses_other", STRANGER = "ses_stranger"
+const parents: Record<string, string | null> = { [ROOT]: null, [CHILD]: ROOT, [GRANDCHILD]: CHILD, [BACK]: ROOT, [FAILED]: ROOT,
+                                                 [QUIET]: ROOT, [OTHER]: null, [STRANGER]: OTHER }
+const task = (child: string | null, status: string, end: number | null, extra: any = {}, description = "look around") => ({
+  type: "tool", tool: "task", state: { status, input: { subagent_type: "explore", description, prompt: "p" },
+    ...(child ? { metadata: { sessionId: child, ...extra.metadata } } : {}), ...(extra.error ? { error: extra.error } : {}),
+    time: { start: 1, ...(end ? { end } : {}) } } })
+const says = (role: string, created: number, ...parts: any[]) => ({ info: { role, time: { created } }, parts })
+const notice = (child: string, state: string, body: string, synthetic = true) => ({ type: "text", synthetic,
+  text: `<task id="${child}" state="${state}">\n<summary>s</summary>\n${body}\n</task>` })
+const messages: Record<string, any[]> = {
+  [ROOT]: [
+    says("user", 1, { type: "text", text: "go" }),
+    says("assistant", 2, task(CHILD, "completed", 10), task(BACK, "completed", 11, { metadata: { background: true } }),
+         { type: "tool", tool: "bash", state: { status: "completed", metadata: { sessionId: FAILED } } }),
+    // Given more work, under another description; a call still asking to run names no child yet.
+    says("assistant", 3, task(CHILD, "running", null, {}, "go on"), task(null, "running", null)),
+    says("assistant", 4, task(FAILED, "error", 20, { metadata: { interrupted: true }, error: "e".repeat(5000) })),
+    says("user", 30, notice(BACK, "error", "<task_error>\nit broke\n</task_error>")),
+    says("user", 31, notice(BACK, "completed", "<task_result>\nx\n</task_result>", false)),  // typed by the user: no notice
+  ],
+  [CHILD]: [says("assistant", 5, task(GRANDCHILD, "completed", 15))],
+  [OTHER]: [says("assistant", 5, task(STRANGER, "completed", 15))],
+}
+let fails = false
+const client = {
+  session: {
+    get: async ({ path }: any) => ({ data: { id: path.id, parentID: parents[path.id] ?? null, title: "t" } }),
+    messages: async ({ path }: any) => (fails ? { error: { name: "Broken" } } : { data: messages[path.id] ?? [] }),
+  },
+}
+const hooks: any = await KaiusapPlugin({ client, directory: process.cwd() })
+for (const id of [ROOT''' + ACTIVITY_HARNESS.split("for (const id of [ROOT", 1)[1].split("const busy =")[0].replace(", CHILD, OTHER]", "]") + r'''
+const children = [CHILD, GRANDCHILD, BACK, FAILED, QUIET, STRANGER, "ses_unknown", 7]
+const found: Record<string, any> = { all: await ask({ type: "tasks", session_id: ROOT, children }) }
+found.none = await ask({ type: "tasks", session_id: ROOT })
+fails = true
+found.failed_read = await ask({ type: "tasks", session_id: ROOT, children })
+console.log(JSON.stringify(found))
+process.exit(0)
+'''
+
+
+@pytest.mark.skipif(BUN is None, reason="no OpenCode executable to run the plugin under")
+def test_tasks_reports_each_childs_first_call_and_the_newest_word_of_it(tmp_path):
+    found = run_harness(tmp_path, TASKS_HARNESS)
+
+    def last(status, at, background=False, interrupted=False, error=None):
+        return {"status": status, "background": background, "interrupted": interrupted, "error": error, "at": at}
+
+    named = {"kind": "explore", "label": "look around"}
+    assert found["all"] == {"ok": True, "tasks": {
+        "ses_child": {**named, "last": last("running", None)},  # its first call's label, its newest call's state
+        "ses_grandchild": {**named, "last": last("completed", 15)},  # from its immediate parent's messages
+        "ses_back": {**named, "last": last("error", 30, error="it broke")},
+        "ses_failed": {**named, "last": last("error", 20, interrupted=True, error="e" * 200)},
+    }}  # nothing for a child no call names, another session's or an unknown one
+    assert found["none"] == {"ok": True, "tasks": {}}
+    assert (found["failed_read"]["ok"], found["failed_read"]["code"]) == (False, "refused")

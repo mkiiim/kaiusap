@@ -221,6 +221,8 @@ def render(verb, result):
     if verb == "sessions":
         lines = []
         for s in r["sessions"]:
+            if s.get("spawned_by"):
+                continue  # the text shows sessions only, not the agents they spawned
             where = {"not_in_tmux": "running, not in tmux", "not_running": "not running"}.get(s["where"], s["where"])
             if s["where"] == "tmux":
                 where = "; ".join(f"tmux \"{p['tmux_session']}\", {'attached' if p['attached'] else 'detached'}" for p in s["tmux_panes"])

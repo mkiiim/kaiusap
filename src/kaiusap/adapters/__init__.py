@@ -84,6 +84,7 @@ class Provider(Protocol):
     def harness(self, session_key: str) -> str | None: ...  # `sessions`' harness_maker: who made the provider's harness
     def harness_version(self, session_key: str) -> str | None: ...  # `sessions`' harness_version: the version running a live session now, else None
     def activity(self, session_key: str) -> dict | None: ...  # `sessions`' activity: {state, waiting_on, observed_at} for a live session, else None
+    def spawned(self, session_key: str) -> list[dict]: ...  # the agents a live top-level session spawned, newest first, at most SPAWNED_LIMIT, as `newest_spawned` keeps them
 
 
 # How far back the end of a session's file is read for its context use, in steps.
@@ -91,8 +92,34 @@ TAIL_STEP = 64 * 1024
 TAIL_LIMIT = 1024 * 1024
 
 
-def tail_records(path, limit=TAIL_LIMIT, step=TAIL_STEP):
-    """The JSON objects of a JSONL file's last lines, newest first, reading back at most `limit` bytes.
+def head_records(path, limit=TAIL_LIMIT, needle=None):
+    """The JSON objects of a JSONL file's first lines, in order, reading at most `limit` bytes (None: the whole
+    file). With `needle` (bytes), only lines that contain it are parsed. A line cut by the limit, a line that
+    isn't a JSON object and a file that can't be read are skipped."""
+    import json
+    try:
+        from .. import system
+        with system.stream(path, "rb") as handle:
+            read = 0
+            for line in handle:
+                read += len(line)
+                if limit is not None and read > limit:
+                    return
+                if needle is not None and needle not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except (OSError, TypeError, ValueError):
+        return
+
+
+def tail_records(path, limit=TAIL_LIMIT, step=TAIL_STEP, needle=None):
+    """The JSON objects of a JSONL file's last lines, newest first, reading back at most `limit` bytes (None: the
+    whole file, as far as the reader goes on asking). With `needle` (bytes), only lines that contain it are parsed.
     A line cut by the limit, a line that isn't a JSON object and a file that can't be read are skipped."""
     import json
     try:
@@ -100,13 +127,15 @@ def tail_records(path, limit=TAIL_LIMIT, step=TAIL_STEP):
         with system.stream(path, "rb") as handle:
             end = handle.seek(0, 2)
             position, head = end, b""
-            while position > 0 and end - position < limit:
-                size = min(step, position, limit - (end - position))
+            while position > 0 and (limit is None or end - position < limit):
+                size = min(step, position) if limit is None else min(step, position, limit - (end - position))
                 position -= size
                 handle.seek(position)
                 lines = (handle.read(size) + head).split(b"\n")
                 head = lines.pop(0) if position > 0 else b""
                 for line in reversed(lines):
+                    if needle is not None and needle not in line:
+                        continue
                     try:
                         record = json.loads(line)
                     except ValueError:
@@ -115,6 +144,11 @@ def tail_records(path, limit=TAIL_LIMIT, step=TAIL_STEP):
                         yield record
     except (OSError, TypeError, ValueError):
         return
+
+
+def text_or_none(value):
+    """A non-empty string as it is, anything else None."""
+    return value if isinstance(value, str) and value else None
 
 
 # Who made a model (`sessions`' `context.model_maker`): the first table entry whose name starts the model id
@@ -150,7 +184,7 @@ def context_use(used, limit, model, at, route=None):
     if type(used) is not int or used < 0:
         return None
     limit = limit if type(limit) is int and limit > 0 else None
-    model = model if isinstance(model, str) and model else None
+    model = text_or_none(model)
     return {"used": used, "limit": limit, "limit_source": "provider" if limit else None,
             "model": model, "model_maker": model_maker(model, route), "at": at if isinstance(at, str) else None}
 
@@ -290,6 +324,57 @@ class UnavailableProvider:
     def activity(self, session_key):
         return None
 
+    def spawned(self, session_key):
+        return []
+
+
+# `sessions`' spawned rows: at most this many under each top-level session, the newest.
+SPAWNED_LIMIT = 10
+
+
+def utc_time(value):
+    """A provider's ISO 8601 time as `sessions` gives one: UTC, to the millisecond, ending in Z; None when
+    `value` isn't such a time. A time with no zone is read as UTC."""
+    from datetime import datetime
+    from .. import system
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return system.utc_text(system.as_utc(datetime.fromisoformat(value)), "milliseconds")
+    except ValueError:
+        return None
+
+
+def newest_spawned(found, parent, limit=SPAWNED_LIMIT):
+    """Of the agents found under the top-level session `parent` (dicts with `session_key`, `spawned_by` and
+    `started_at`), the newest that fit in `limit`, newest first, unknown start times last. An agent is kept only
+    with every agent between it and `parent`, so a kept row's parent is always kept too, and the total never
+    passes `limit`. An agent whose chain doesn't reach `parent` is left out."""
+    rows = {}
+    for row in found:
+        if isinstance(row, dict) and isinstance(row.get("session_key"), str) and row["session_key"] != parent:
+            rows.setdefault(row["session_key"], row)
+
+    def chain(key):
+        keys = []
+        while key != parent:
+            if key in keys or key not in rows:
+                return None
+            keys.append(key)
+            key = rows[key].get("spawned_by")
+        return keys
+
+    order = sorted(rows.values(), key=lambda row: row.get("started_at") or "", reverse=True)
+    order.sort(key=lambda row: row.get("started_at") is None)
+    kept = set()
+    for row in order:
+        keys = chain(row["session_key"])
+        if keys is None:
+            continue
+        new = [key for key in keys if key not in kept]
+        if len(kept) + len(new) <= limit:
+            kept.update(new)
+    return [row for row in order if row["session_key"] in kept]
 
 
 # `activity`: the states and the waits a reading may name, in this order.
@@ -431,6 +516,9 @@ class Providers:
 
     def activity(self, session_key):
         return self.for_key(session_key).activity(session_key)
+
+    def spawned(self, session_key):
+        return self.for_key(session_key).spawned(session_key)
 
     def tell(self, text, event="UserPromptSubmit", provider="codex"):
         return self.named(provider).tell(text, event)

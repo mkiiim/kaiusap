@@ -17,7 +17,7 @@ def version():
     try:
         return installed("kaiusap")
     except PackageNotFoundError:
-        return "0.5.2"
+        return "0.6.0"
 
 
 def installed(record=None):

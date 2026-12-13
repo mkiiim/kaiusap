@@ -1048,6 +1048,10 @@ class OpenCode2Adapter(TerminalProcesses):
         """None: OpenCode 2's service endpoints are to be checked live first, and not until setting and clearing it on every path is proven."""
         return None
 
+    def spawned(self, session_key):
+        """No rows: OpenCode 2's subagents aren't read yet."""
+        return []
+
     def harness_version(self, session_key):
         """The service's version (`GET /api/info`), which runs every session, for a session a running terminal
         shows now. None otherwise, or when the service doesn't answer."""

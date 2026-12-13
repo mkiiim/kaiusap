@@ -30,6 +30,7 @@ const IDENTITY_ARGUMENT = "_kaiusap_session"
 // constant hooks and the screen, each with a margin for starting the process.
 const LIMIT_MS: Record<string, number> = { "session.start": 3500, "chat.message": 1500, "tool.execute.before": 1500 }
 const MAX_LINE = 1 << 20
+const ERROR_LIMIT = 200 // characters of a `task` call's error in a `tasks` answer
 
 type Info = { parentID?: string | null; title?: string | null }
 type Output = { tell?: string; title?: string; toast?: string; deny?: string }
@@ -237,6 +238,48 @@ export const KaiusapPlugin = async ({ client, directory, serverUrl }: any) => {
     return { ok: true, sessions, requests }
   }
 
+  // What OpenCode's messages say of the child sessions asked about, for `tasks`, with no verdict. A child's
+  // immediate parent holds the `task` calls that ran it, each naming it in its metadata once it has started it (a
+  // continued child has more than one), and, for a child left in the background, the notice of its end that OpenCode
+  // adds as a synthetic text. For each child: the first call's agent type and description, and the newest of these.
+  async function tasks(id: string, children: unknown[]): Promise<Record<string, unknown>> {
+    const byParent = new Map<string, Set<string>>()
+    for (const child of children) {
+      if (typeof child !== "string") continue
+      const { root, parent } = await rootOf(child)
+      if (root !== id || !parent) continue
+      byParent.set(parent, (byParent.get(parent) ?? new Set()).add(child))
+    }
+    const short = (error: unknown) => (typeof error === "string" ? error.slice(0, ERROR_LIMIT) : null)
+    const found: Record<string, any> = {}
+    for (const [parent, asked] of byParent) {
+      for (const message of await data(client.session.messages({ path: { id: parent } }), "array")) {
+        for (const part of message?.parts ?? []) {
+          if (part?.type === "tool" && part.tool === "task") {
+            const state = part.state ?? {}
+            const child = state.metadata?.sessionId
+            if (!asked.has(child)) continue
+            found[child] ??= { kind: state.input?.subagent_type ?? null, label: state.input?.description ?? null }
+            found[child].last = {
+              status: state.status ?? null, background: state.metadata.background === true,
+              interrupted: state.metadata.interrupted === true, error: short(state.error), at: state.time?.end ?? null,
+            }
+          } else if (part?.type === "text" && part.synthetic === true && typeof part.text === "string") {
+            const [, child, status] = part.text.match(/^<task id="([^"]+)" state="(completed|error)">/) ?? []
+            if (!child || !asked.has(child)) continue
+            found[child] ??= { kind: null, label: null }
+            found[child].last = {
+              status, background: false, interrupted: false,
+              error: short(part.text.match(/<task_error>\n([\s\S]*)\n<\/task_error>/)?.[1]),
+              at: message.info?.time?.created ?? null,
+            }
+          }
+        }
+      }
+    }
+    return { ok: true, tasks: found }
+  }
+
   async function answer(request: any): Promise<Record<string, unknown>> {
     const id = typeof request?.session_id === "string" ? request.session_id : ""
     if (!id || !touched(id)) return { ok: false, code: "not_live" }
@@ -291,6 +334,13 @@ export const KaiusapPlugin = async ({ client, directory, serverUrl }: any) => {
     if (request.type === "activity") {
       try {
         return await activity(id)
+      } catch (error) {
+        return { ok: false, code: "refused", message: String(error) }
+      }
+    }
+    if (request.type === "tasks") {
+      try {
+        return await tasks(id, Array.isArray(request.children) ? request.children : [])
       } catch (error) {
         return { ok: false, code: "refused", message: String(error) }
       }
