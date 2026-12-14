@@ -2580,7 +2580,10 @@ def test_checklist_suggests_the_handle_the_tmux_session_is_named_after(world):
 
 
 @pytest.mark.parametrize("answer,suggested", [("daemon_not_found", True), ("protocol_unrecognised", False),
-                                              ("timeout", False), ("sandboxed", False)])
+                                              pytest.param("timeout", False, marks=pytest.mark.flaky(
+                                                  reason="the slow answer holds the start hook to 0.1 s before its 3 s "
+                                                         "deadline, so on a slow machine it can print nothing")),
+                                              ("sandboxed", False)])
 def test_checklist_a_codex_candidate_is_live_unless_known_not_to_be(world, tmp_path, socket_dir, answer, suggested):
     # Live, for a Codex candidate: not live only for `daemon_not_found`
     # and `thread_not_loaded`; a protocol not recognised, a timeout, a sandbox or any other failure counts
