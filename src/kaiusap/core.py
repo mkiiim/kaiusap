@@ -657,6 +657,7 @@ class Core:
                 rows[owner] = {"provider": owner.split(":", 1)[0], "session_id": owner.split(":", 1)[1].split("/", 1)[0],
                                "session_key": owner, **self.provider.where(owner)}
         formerly = self.formerly(view)
+        spawned = {}
         for key, row in rows.items():
             row["handle"] = held(bindings, key)
             row.setdefault("note", None)
@@ -677,12 +678,52 @@ class Core:
                 row["context"] = self.provider.context(key)  # best effort, never fails the listing
             except (Error, OSError):
                 row["context"] = None
+            spawned[key] = self.top_level(key, row)
         missing = self.provider.missing() if hasattr(self.provider, "missing") else (
             ["provider"] if isinstance(self.provider, UnavailableProvider) else [])
-        # Both providers' visible running sessions precede inactive handles.
-        ordered = sorted(rows.values(), key=lambda row: row.get("where") in {"unknown", "not_running"})
+        # Both providers' visible running sessions precede inactive handles; each session's spawned agents follow it.
+        ordered = []
+        for row in sorted(rows.values(), key=lambda row: row.get("where") in {"unknown", "not_running"}):
+            ordered.append(row)
+            ordered.extend(self.spawned_row(agent) for agent in spawned[row["session_key"]]
+                           if agent["session_key"] not in rows)
         return {"sessions": ordered,
                 "warnings": [f"Session discovery is not implemented for {name} yet." for name in missing]}
+
+    def top_level(self, key, row):
+        """Fill a top-level row's link and capability fields, and return the agents it spawned: listed only while
+        it is live, as its provider reads them (at most the newest ten, each with its chain up to this session)."""
+        row.update(spawned_by=None, kind=None, label=None, started_at=None, ended_at=None, end_status=None)
+        try:
+            live = self.provider.liveness(key)
+        except (Error, OSError, ValueError, TimeoutError):
+            live = {}
+        row["can_be_woken"] = live.get("can_be_woken") is True
+        row["can_send"] = row["handle"] is not None
+        row["can_hold_handle"] = True
+        if not live.get("live"):
+            return []
+        try:
+            return self.provider.spawned(key)
+        except (Error, OSError, ValueError, TimeoutError) as exc:
+            self.store.warnings.append(f"The agents session {key} spawned couldn't be read: {exc}")
+            return []
+
+    def spawned_row(self, agent):
+        """A spawned agent's row: the fields of any row, from what its provider knows of the agent alone. It holds
+        no handle and can't send or be woken, and has no terminal of its own: a reader follows `spawned_by` to the
+        top-level row for that. `end_status` (`completed`, `failed`, `stopped`, or null when its provider doesn't say)
+        is how it ended, so it is null whenever `ended_at` is."""
+        key = agent["session_key"]
+        provider, rest = key.split(":", 1)
+        return {"provider": provider, "session_id": rest.split("/", 1)[0], "session_key": key, "handle": None,
+                "cwd": agent.get("cwd"), "name": None, "where": None, "tmux_panes": [], "hosts": [], "command": None,
+                "trusted": None, "detached": False, "note": None, "formerly": [],
+                "harness_maker": self.provider.harness(key), "harness_version": None,
+                "activity": agent.get("activity"), "context": agent.get("context"),
+                "spawned_by": agent.get("spawned_by"), "can_be_woken": False, "can_send": False,
+                "can_hold_handle": False, "end_status": agent.get("end_status") if agent.get("ended_at") else None,
+                **{field: agent.get(field) for field in ("kind", "label", "started_at", "ended_at")}}
 
     def formerly(self, view):
         """`sessions[].formerly`: for each persona's current session, the handles its persona held

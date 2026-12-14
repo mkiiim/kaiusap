@@ -2130,3 +2130,162 @@ def test_the_native_part_writes_the_activity_records_and_prints_nothing(store, t
     assert len(rows) == 1 and {k: v for k, v in rows[0].items() if k != "at"} == {"session_id": "s-1", **expected}
     assert list(rows[0]) == ["at", "kind", "session_id", "agent_id", "tool"]
     assert not (store.root / "hook-errors.log").exists()
+
+
+# ----- spawned agents' rows: subagents, from their files beside the session's transcript -------------------------
+
+
+def subagent_files(tmp_path, fixture, agent, lines, meta=None):
+    """A subagent's transcript and, unless `meta` is False, its `meta.json`, beside the session's transcript."""
+    folder = tmp_path / fixture.SESSION / "subagents"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"agent-{agent}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+    if meta is not False:
+        (folder / f"agent-{agent}.meta.json").write_text(json.dumps(meta if meta is not None else {
+            "agentType": "Explore", "description": f"look into {agent}", "toolUseId": f"toolu_{agent}", "spawnDepth": 1}))
+
+
+def sidechain(seconds, agent, **extra):
+    return {"type": "assistant", "isSidechain": True, "agentId": agent, "timestamp": at(seconds), "cwd": "/fixture/sub",
+            "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [],
+                        "usage": {"input_tokens": 10, "cache_read_input_tokens": 90}}, **extra}
+
+
+def tool_result(seconds, tool_use):
+    return user(seconds, [{"type": "tool_result", "tool_use_id": tool_use, "content": "done"}])
+
+
+def claude_spawned_world(store, tmp_path, transcript_lines):
+    from kaiusap.store import now
+    fixture, world = activity_world(store, tmp_path)
+    transcript = tmp_path / f"{fixture.SESSION}.jsonl"
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in transcript_lines))
+    store.start({"at": now(), "provider": "claude", "session_id": fixture.SESSION, "session_key": f"claude:{fixture.SESSION}",
+                 "source": "startup", "cwd": "/fixture", "transcript": str(transcript), "pid": fixture.PID})
+    return fixture, world
+
+
+def test_spawned_rows_are_the_subagents_with_their_own_facts(store, tmp_path):
+    from kaiusap.adapters.claude import ACTIVITY_FILE
+    fixture, world = claude_spawned_world(store, tmp_path, [user(1), tool_result(9, "toolu_done1")])
+    try:
+        key = f"claude:{fixture.SESSION}"
+        subagent_files(tmp_path, fixture, "done1", [{"type": "user", "isSidechain": True}, sidechain(2, "done1")])
+        subagent_files(tmp_path, fixture, "asking", [sidechain(3, "asking")])
+        subagent_files(tmp_path, fixture, "busy", [sidechain(4, "busy"), sidechain(6, "busy")])
+        subagent_files(tmp_path, fixture, "nometa", [sidechain(5, "nometa")], meta=False)  # its end can't be told: no row
+        subagent_files(tmp_path, fixture, "badmeta", [sidechain(1, "badmeta")], meta=["not", "an", "object"])
+        subagent_files(tmp_path, fixture, "bad.id", [sidechain(5, "x")])  # not an agent id: no row
+        store.append(ACTIVITY_FILE, {**ask(3.5, agent="asking"), "session_id": fixture.SESSION})
+        store.append(ACTIVITY_FILE, {**ask(5, agent="busy"), "session_id": fixture.SESSION})  # answered at 6
+        world.reachable()
+        world.adapter.reset()
+        rows = world.adapter.spawned(key)
+        assert [row["session_key"] for row in rows] == [f"{key}/{agent}" for agent in ("busy", "asking", "done1", "badmeta")]
+        by = {row["session_key"].rsplit("/", 1)[1]: row for row in rows}
+        assert all(row["spawned_by"] == key for row in rows)
+        assert {field: by["done1"][field] for field in ("kind", "label", "started_at", "ended_at", "cwd", "activity")} == {
+            "kind": "Explore", "label": "look into done1", "started_at": "2026-11-13T12:00:02.000Z",
+            "ended_at": "2026-11-13T12:00:09.000Z", "cwd": "/fixture/sub", "activity": None}
+        assert by["done1"]["context"]["used"] == 100 and by["done1"]["context"]["model"] == "claude-opus-5-5"
+        assert (by["asking"]["ended_at"], by["asking"]["activity"]["state"], by["asking"]["activity"]["waiting_on"]) == (
+            None, "blocked", ["approval"])
+        assert by["busy"]["activity"]["state"] == "working"
+        assert (by["badmeta"]["kind"], by["badmeta"]["label"], by["badmeta"]["ended_at"]) == (None, None, None)
+        assert world.adapter.spawned(f"{key}/busy") == []  # only a top-level session spawns rows
+        # Through `sessions`: the rows follow the session, and the session's own context is still its own.
+        from kaiusap.adapters import Providers
+        from kaiusap.core import Core
+        world.adapter.reset()
+        calls, run = [], world.adapter.run
+        world.adapter.run = lambda args, limit, env: calls.append(args) or run(args, limit, env)
+        result = Core(store, Identity(), Providers({"claude": world.adapter}, store)).run("sessions", {})
+        keys = [row["session_key"] for row in result["sessions"]]
+        assert keys[keys.index(key) + 1:keys.index(key) + 5] == [row["session_key"] for row in rows]
+        spawned = {row["session_key"]: row for row in result["sessions"] if row["spawned_by"]}
+        assert spawned[f"{key}/done1"]["context"]["used"] == 100 and spawned[f"{key}/busy"]["can_send"] is False
+        # Each row's liveness reuses what the call already read: one listing, one `ps` per process.
+        assert sum(args[:1] == ["claude"] for args in calls) == 1
+        assert sum(args[:1] == ["ps"] and args[-1] == str(fixture.PID) for args in calls) <= 1
+    finally:
+        world.close()
+
+
+def test_spawned_rows_are_the_newest_ten(store, tmp_path):
+    fixture, world = claude_spawned_world(store, tmp_path, [user(1)])
+    try:
+        for n in range(12):
+            subagent_files(tmp_path, fixture, f"a{n:02d}", [sidechain(10 + n, f"a{n:02d}")])
+        world.reachable()
+        rows = world.adapter.spawned(f"claude:{fixture.SESSION}")
+        assert [row["session_key"].rsplit("/", 1)[1] for row in rows] == [f"a{n:02d}" for n in range(11, 1, -1)]
+    finally:
+        world.close()
+
+
+def test_spawned_rows_are_none_without_a_transcript_or_subagents(store, tmp_path):
+    fixture, world = activity_world(store, tmp_path)
+    try:
+        key = f"claude:{fixture.SESSION}"
+        world.reachable()
+        assert world.adapter.spawned(key) == []  # no start record names a transcript
+        claude_spawned_world(store, tmp_path, [user(1)])  # a transcript, and no subagents folder beside it
+        assert world.adapter.spawned(key) == []
+    finally:
+        world.close()
+
+
+def test_a_subagents_activity_is_null_when_the_session_has_no_live_process(store, tmp_path):
+    fixture, world = claude_spawned_world(store, tmp_path, [user(1)])
+    try:
+        subagent_files(tmp_path, fixture, "a1", [sidechain(2, "a1")])
+        rows = world.adapter.spawned(f"claude:{fixture.SESSION}")  # the base asks only for live sessions
+        assert [row["activity"] for row in rows] == [None]
+    finally:
+        world.close()
+
+
+def launch(seconds, tool_use, background=False):
+    """The session's Agent call that starts a subagent."""
+    return {"type": "assistant", "timestamp": at(seconds), "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": tool_use, "name": "Agent",
+         "input": {"description": "d", "prompt": "p", **({"run_in_background": True} if background else {})}}]}}
+
+
+@pytest.mark.parametrize("last, expected", [
+    (sidechain(6, "bg"), "working"),  # still at work, though its launch's result came at once
+    (sidechain(6, "bg", message={"role": "assistant", "stop_reason": "end_turn", "content": []}), "working"),  # nor does a reply that ended its turn end it
+])
+def test_a_background_subagent_isnt_ended_by_its_launchs_result(store, tmp_path, last, expected):
+    fixture, world = claude_spawned_world(store, tmp_path, [user(1), launch(2, "toolu_bg", background=True),
+                                                            tool_result(2.5, "toolu_bg"), launch(3, "toolu_fg"),
+                                                            tool_result(8, "toolu_fg")])
+    try:
+        subagent_files(tmp_path, fixture, "bg", [sidechain(2.2, "bg"), last])
+        subagent_files(tmp_path, fixture, "fg", [sidechain(3.2, "fg")])
+        world.reachable()
+        rows = {row["session_key"].rsplit("/", 1)[1]: row for row in world.adapter.spawned(f"claude:{fixture.SESSION}")}
+        assert rows["bg"]["ended_at"] is None and (rows["bg"]["activity"] and rows["bg"]["activity"]["state"]) == expected
+        assert rows["fg"]["ended_at"] == "2026-11-13T12:00:08.000Z" and rows["fg"]["activity"] is None
+    finally:
+        world.close()
+
+
+def test_results_are_read_back_only_as_far_as_the_agents_starts(tmp_path):
+    from kaiusap.adapters.claude import ClaudeAdapter
+
+    def stamp(minute):
+        return f"2026-11-13T12:{minute:02d}:00.000Z"
+
+    def result(minute, tool_use):
+        return {**tool_result(0, tool_use), "timestamp": stamp(minute)}
+
+    transcript = tmp_path / "t.jsonl"
+    # A result far older than the agents' starts, which no real result can be: read back that far, it would count.
+    lines = [result(0, "toolu_a"), *({**user(0), "timestamp": stamp(10 + n)} for n in range(30)), result(50, "toolu_b")]
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    ended, background = ClaudeAdapter.results(str(transcript), {"toolu_a": stamp(45), "toolu_b": stamp(48)})
+    assert ended == {"toolu_b": (stamp(50), None)} and background == set()
+    # An agent whose start isn't known can't bound the read: the whole file is read.
+    assert ClaudeAdapter.results(str(transcript), {"toolu_a": None})[0] == {"toolu_a": (stamp(0), None)}
+    assert ClaudeAdapter.results(str(transcript), {"toolu_a": "not a time"})[0] == {"toolu_a": (stamp(0), None)}

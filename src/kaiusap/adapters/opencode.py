@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, text_or_none, tmux
 from .. import system
 from ..system import run_command
 from .terminal import TerminalProcesses
@@ -78,6 +78,11 @@ LOOKUP_LIMIT = 2  # a `session` or `context` line outside a delivery: best effor
 ACTIVE_STATUSES = {"busy", "retry"}
 WAITING_CALLS = {"pending", "running"}
 REQUEST_WAITS = {"permission": "approval", "question": "user_input"}
+# The errors a `task` call ends with when it, or the child session it ran, was interrupted (read in OpenCode 1.19.5's
+# source); `{child}` is the child's id. Any other error is the child's failure.
+INTERRUPTED_TASK = ("Tool execution aborted", "Cancelled", "Task cancelled", "Tool execution failed: Task cancelled",
+                    "Subagent failed (task_id: {child}): Aborted",
+                    "Tool execution failed: Subagent failed (task_id: {child}): Aborted")
 
 # `setup`: the three items, at their places in its order.
 SETUP_PLUGIN, SETUP_MCP, SETUP_VERSION = 7, 8, 9
@@ -254,7 +259,7 @@ class OpenCodeAdapter(TerminalProcesses):
         self.reset()
 
     def reset(self):
-        self._processes, self._panes, self._parents, self._contexts = {}, None, None, {}
+        self._processes, self._panes, self._parents, self._contexts, self._activities = {}, None, None, {}, {}
 
     def finish(self, catch_up=True):
         self.reset()
@@ -489,7 +494,8 @@ class OpenCodeAdapter(TerminalProcesses):
                 self.pane_key(event, raw_pane)
             record = {"at": at, "provider": PROVIDER, "session_id": root, "session_key": key, "source": source}
             if source == "subagent":
-                record["agent_id"] = agent
+                # The child's immediate parent too, so a child of a child is placed under it.
+                record.update(agent_id=agent, parent_id=text_or_none(payload.get("parent_id")))
             record.update(cwd=event["cwd"], pid=pid, process_started_at=started, socket=event["socket"],
                           tmux_pane=event["tmux_pane"])
             event["record"] = record
@@ -751,7 +757,7 @@ class OpenCodeAdapter(TerminalProcesses):
                 pass
 
     def ask(self, path, request, limit):
-        """A lookup line (`session`, `rename`, `context`, `activity`): its answer, or None when the plugin couldn't be asked."""
+        """A lookup line (`session`, `rename`, `context`, `activity`, `tasks`): its answer, or None when the plugin couldn't be asked."""
         if not path:
             return None
         saved = self._deadline
@@ -890,35 +896,119 @@ class OpenCodeAdapter(TerminalProcesses):
 
     def activity(self, session_key):
         """What a live session and its subagents are doing, from what the plugin reads of OpenCode's own state in
-        its process: each one's status, and their pending approvals and questions with the status of the tool call
-        that asked each. An interrupt during such a wait ends the turn and fails its tool call but leaves the
-        request pending, so a request counts only while its session is busy or retrying and its tool call is
-        still pending or running (or, from no tool call, while its session is busy). `blocked` on `approval` or `user_input` for such
-        a request; `working` while any of the sessions is busy or retrying; else `idle`. None when the session
-        isn't live, the plugin is too old to say (`unknown_request`), its read failed, its answer has a shape not
-        recognised, or the key is a subagent's."""
-        from . import activity_reading
+        its process (`activity_answer`), decided over all of them (`decide_activity`). None when the session isn't
+        live, the plugin can't say, or the key is a subagent's."""
         session = root_of(session_key)
         if not session or "/" in session_key:
             return None
-        record = self.live_record(session)
-        if not record or not record.get("socket"):
-            return None
-        answer = self.ask(record["socket"], {"type": "activity", "session_id": session}, LOOKUP_LIMIT)
-        if not answer or answer.get("ok") is not True:
-            return None
-        sessions, requests = answer.get("sessions"), answer.get("requests")
-        if not (isinstance(sessions, dict) and all(isinstance(v, str) for v in sessions.values())
-                and isinstance(requests, list) and all(
-                    isinstance(r, dict) and r.get("kind") in REQUEST_WAITS and isinstance(r.get("session_id"), str)
-                    and (r.get("tool_call") is None or isinstance(r.get("tool_call"), str)) for r in requests)):
-            return None
+        answer = self.activity_answer(session)
+        return self.decide_activity(*answer) if answer else None
+
+    def activity_answer(self, session):
+        """The plugin's `activity` facts for a live session and its subagents, asked once per call (the session's
+        row and its subagents' rows share it): (each one's status that isn't idle, by session; the pending
+        approvals and questions of theirs), or None when the session isn't live, the plugin is too old to say
+        (`unknown_request`), its read failed, or its answer has a shape not recognised."""
+        if session not in self._activities:
+            self._activities[session] = None
+            record = self.live_record(session)
+            answer = self.ask(record["socket"], {"type": "activity", "session_id": session}, LOOKUP_LIMIT) if (
+                record and record.get("socket")) else None
+            if answer and answer.get("ok") is True:
+                sessions, requests = answer.get("sessions"), answer.get("requests")
+                if (isinstance(sessions, dict) and all(isinstance(v, str) for v in sessions.values())
+                        and isinstance(requests, list) and all(
+                            isinstance(r, dict) and r.get("kind") in REQUEST_WAITS and isinstance(r.get("session_id"), str)
+                            and (r.get("tool_call") is None or isinstance(r.get("tool_call"), str)) for r in requests)):
+                    self._activities[session] = (sessions, requests)
+        return self._activities[session]
+
+    @staticmethod
+    def decide_activity(sessions, requests, only=None):
+        """The reading of the plugin's facts, over every session they name, or with `only` over that session
+        alone. An interrupt during an approval or a question ends the turn and fails its tool call but leaves the
+        request pending, so a request counts only while its session is busy or retrying and its tool call is still
+        pending or running (or, from no tool call, while its session is busy). `blocked` on `approval` or
+        `user_input` for such a request; `working` while a session is busy or retrying; else `idle` (an idle
+        session has no status)."""
+        from . import activity_reading
+        if only is not None:
+            sessions = {only: sessions[only]} if only in sessions else {}
+            requests = [r for r in requests if r["session_id"] == only]
         active = {name for name, status in sessions.items() if status in ACTIVE_STATUSES}
         waits = [REQUEST_WAITS[r["kind"]] for r in requests if r["session_id"] in active and (
             r["tool_call"] in WAITING_CALLS if r["tool_call"] is not None else sessions[r["session_id"]] == "busy")]
         if waits:
             return activity_reading("blocked", waits)
         return activity_reading("working" if active else "idle")
+
+    def spawned(self, session_key):
+        """The child sessions a live session's subagents run in, at any depth, newest first, at most the newest
+        ten: those kaiusap's `subagent` start records name under it. A record names the child's immediate parent
+        when it has `parent_id` (older records don't, and their children are placed under the session). `started_at`
+        is the child's first record, `cwd` its record's. `kind`, `label`, `ended_at` and `end_status` come from the
+        `task` calls that ran it (`task_answer`, `task_end`); null when the plugin can't say. `activity` is the child's own, from the session's one `activity` answer: its status and
+        its own requests; null when the plugin can't say."""
+        from . import newest_spawned, utc_time
+        session = root_of(session_key)
+        if not session or "/" in session_key:
+            return []
+        first = {}
+        try:
+            for row in self.store.rows(STARTS):
+                agent = row.get("agent_id")
+                if (row.get("provider") == PROVIDER and row.get("source") == "subagent" and row.get("session_id") == session
+                        and isinstance(agent, str) and agent and agent != session and agent not in first):
+                    first[agent] = row
+        except (OSError, ValueError) as exc:
+            self.store.warnings.append(f"The subagents of OpenCode session {session} couldn't be read: {exc}")
+            return []
+        found = []
+        for agent, row in first.items():
+            parent = text_or_none(row.get("parent_id"))
+            found.append({"session_key": f"{PROVIDER}:{session}/{agent}",
+                          "spawned_by": f"{PROVIDER}:{session}/{parent}" if parent in first and parent != agent else session_key,
+                          "kind": None, "label": None, "started_at": utc_time(row.get("at")), "ended_at": None,
+                          "end_status": None, "cwd": text_or_none(row.get("cwd"))})
+        kept = newest_spawned(found, session_key)
+        answer = self.activity_answer(session) if kept else None
+        tasks = self.task_answer(session, [row["session_key"].rsplit("/", 1)[1] for row in kept]) if kept else {}
+        for row in kept:
+            child = row["session_key"].rsplit("/", 1)[1]
+            row["activity"] = self.decide_activity(*answer, only=child) if answer else None
+            task = tasks.get(child)
+            if isinstance(task, dict):
+                row["kind"], row["label"] = text_or_none(task.get("kind")), text_or_none(task.get("label"))
+                row["ended_at"], row["end_status"] = self.task_end(child, task.get("last"))
+        return kept
+
+    def task_answer(self, session, children):
+        """The plugin's `tasks` facts for these child sessions of a live session, by child: the `kind` and `label` of
+        the first `task` call that ran it, and the `last` thing its parent's messages say of it. Empty when the
+        session isn't live, the plugin is too old to say (`unknown_request`) or its read failed."""
+        record = self.live_record(session)
+        answer = self.ask(record["socket"], {"type": "tasks", "session_id": session, "children": children}, LOOKUP_LIMIT) if (
+            record and record.get("socket")) else None
+        tasks = answer.get("tasks") if answer and answer.get("ok") is True else None
+        return tasks if isinstance(tasks, dict) else {}
+
+    @staticmethod
+    def task_end(child, last):
+        """When and how a child's newest run ended, (None, None) while it runs or when that isn't known. A completed
+        call that left the child in the background only launched it: the end is then the notice OpenCode adds to the
+        parent's messages, at the time it added it. An interruption is `stopped`: marked on the call, or told by its
+        error (INTERRUPTED_TASK)."""
+        if not isinstance(last, dict) or last.get("status") not in ("completed", "error"):
+            return None, None
+        if last["status"] == "completed":
+            if last.get("background") is True:
+                return None, None
+            status = "completed"
+        elif last.get("interrupted") is True or last.get("error") in [text.format(child=child) for text in INTERRUPTED_TASK]:
+            status = "stopped"
+        else:
+            status = "failed"
+        return iso_ms(last.get("at")), status
 
     def harness_version(self, session_key):
         """The running OpenCode process's version, which the plugin reads from its own process

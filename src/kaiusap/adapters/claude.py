@@ -2,7 +2,8 @@
 
 All process and tmux calls use an injectable runner, and inbox sockets an
 injectable socket factory. The transcript reads are the bounded continued-in
-lookup when a fork starts and `sessions`' context use, from the transcript's end.
+lookup when a fork starts and `sessions`' context use, from the transcript's end,
+and `sessions`' subagent rows, from the files beside it and the results in it.
 """
 from datetime import datetime
 import json
@@ -10,7 +11,7 @@ import os
 import re
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, text_or_none, tmux
 from .shell import bash_verbs
 from .daemon import linux_start_time, time_locale_env, windows_args, windows_facts
 from .terminal import TerminalProcesses
@@ -64,6 +65,10 @@ ACTIVITY_FILE = "sessions/claude/activity.jsonl"
 ASKS = {"PermissionRequest", "Elicitation"}
 STOPS = {"Stop", "StopFailure"}
 INTERRUPT = "[Request interrupted by user"
+# `sessions`' subagent rows: how much older than its agent's start a tool call's line may be.
+RESULT_SLACK = 60
+# How a background agent's end notice says it ended, as `end_status`. `killed` is Claude's own name for a stop.
+NOTICE_STATUSES = {"completed": "completed", "failed": "failed", "stopped": "stopped", "killed": "stopped"}
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -123,6 +128,37 @@ def interrupted(line):
     texts = [content] if isinstance(content, str) else [part.get("text") for part in content
              if isinstance(part, dict) and part.get("type") == "text"] if isinstance(content, list) else []
     return any(isinstance(text, str) and text.startswith(INTERRUPT) for text in texts)
+
+
+def reply_context(path, fields, sidechain=False):
+    """The context use of a transcript's latest reply with usage: the sum of `fields` in its `message.usage`.
+    The transcript has no limit, so `limit` is null; none is inferred from the model. A session's own transcript
+    skips sidechain lines; a subagent's, whose every line is one, takes them (`sidechain`). None when no reply
+    with usage is found."""
+    for line in tail_records(path):
+        message = line.get("message")
+        if line.get("type") != "assistant" or bool(line.get("isSidechain")) != sidechain or not isinstance(message, dict):
+            continue
+        usage = message.get("usage")
+        if message.get("model") == "<synthetic>" or not isinstance(usage, dict):
+            continue
+        counts = [usage.get(field, 0) for field in fields]
+        if all(type(count) is int and count >= 0 for count in counts) and sum(counts):
+            return context_use(sum(counts), None, message.get("model"), line.get("timestamp"))
+    return None
+
+
+def end_notice(line):
+    """(the id of the agent a session transcript's line says has stopped, the status it gives), or None. When a
+    background agent stops, Claude queues a notice: a `queue-operation` line, `enqueue`, whose text starts with `<task-notification>` and
+    has the agent's id as `<task-id>` and a `<status>` (NOTICE_STATUSES). Its `<tool-use-id>` can't name the agent:
+    after a resume it is the call that resumed it. A notice with no status isn't an end."""
+    text = line.get("content")
+    if (line.get("type") != "queue-operation" or line.get("operation") != "enqueue" or not isinstance(text, str)
+            or not text.startswith("<task-notification>")):
+        return None
+    agent, status = re.search(r"<task-id>([^<]+)</task-id>", text), re.search(r"<status>([^<]+)</status>", text)
+    return (agent[1], status[1]) if agent and status else None
 
 
 class ClaudeAdapter(TerminalProcesses):
@@ -915,11 +951,35 @@ class ClaudeAdapter(TerminalProcesses):
         `working` when the newest user line, not an interrupt, is newer than the newest Stop or StopFailure and the
         process start; else `idle`. None for a spawned agent's key, a session that isn't live, no record since the
         process started (its hooks aren't loaded, or no turn has ended yet), or a transcript that can't be read."""
-        from pathlib import Path
         from . import activity_reading
         if not session_key or "/" in session_key:
             return None
-        sid = session_key.split(":", 1)[-1]
+        basis = self.activity_basis(session_key.split(":", 1)[-1])
+        if basis is None or basis["newest"] is None:
+            return None
+        main = transcript_marks(basis["transcript"])
+        if main is None:
+            return None
+        waits = set()
+        for agent, ask in basis["asks"].items():
+            wait = self.waiting(basis["transcript"], agent, ask, main)
+            if wait is False:
+                return None
+            if wait:
+                waits.add(wait)
+        if waits:
+            return activity_reading("blocked", waits)
+        user, newest, stop, started = main[1], basis["newest"], basis["stop"], basis["started"]
+        if newest[0].get("kind") == "StopFailure" and (user is None or user[0] <= newest[1]):
+            return activity_reading("error")
+        if user and user[0] > max(started, stop[1] if stop else started) and not interrupted(user[1]):
+            return activity_reading("working")
+        return activity_reading("idle")
+
+    def activity_basis(self, sid):
+        """What `activity` reads of a live session: its transcript, its process's start, and of its activity records
+        since then the newest ask by each asker (None for the session itself, else a subagent's id), the newest
+        Stop or StopFailure of its own and the newest record. None when it isn't live or has no transcript."""
         status = self.status(f"claude:{sid}")
         if status["reason_code"] in {"not_live", "listing_failed", "two_processes"} or not status.get("entry"):
             return None
@@ -927,9 +987,7 @@ class ClaudeAdapter(TerminalProcesses):
         if not process or not process[0]:
             return None
         started = datetime.fromisoformat(process[0])
-        record = status.get("record") if (status.get("record") or {}).get("transcript") else self.store.latest(
-            "sessions/starts.jsonl", lambda r: r.get("provider") == "claude" and r.get("session_id") == sid
-            and isinstance(r.get("transcript"), str))
+        record = status.get("record") if (status.get("record") or {}).get("transcript") else self.transcript_record(sid)
         transcript = (record or {}).get("transcript")
         if not isinstance(transcript, str) or not transcript:
             return None
@@ -948,32 +1006,31 @@ class ClaudeAdapter(TerminalProcesses):
                 asks.setdefault(row.get("agent_id"), (row, at))
             elif row.get("kind") in STOPS and row.get("agent_id") is None and stop is None:
                 stop = (row, at)
-        if newest is None:
-            return None
-        main = transcript_marks(transcript)
-        if main is None:
-            return None
-        waits = set()
-        for agent, (row, at) in asks.items():
-            if agent is None:
-                marks = main
-            elif isinstance(agent, str) and AGENT_ID.fullmatch(agent):
-                marks = transcript_marks(str(Path(transcript).with_suffix("")) + f"/subagents/agent-{agent}.jsonl")
-            else:
-                return None
-            if marks is None:
-                return None
-            if marks[0] is None or marks[0] <= at:
-                waits.add("user_input" if row.get("kind") == "Elicitation" or row.get("tool") == "AskUserQuestion"
-                          else "approval")
-        if waits:
-            return activity_reading("blocked", waits)
-        user = main[1]
-        if newest[0].get("kind") == "StopFailure" and (user is None or user[0] <= newest[1]):
-            return activity_reading("error")
-        if user and user[0] > max(started, stop[1] if stop else started) and not interrupted(user[1]):
-            return activity_reading("working")
-        return activity_reading("idle")
+        return {"transcript": transcript, "started": started, "asks": asks, "stop": stop, "newest": newest}
+
+    @staticmethod
+    def waiting(transcript, agent, ask, main=None):
+        """What an asker's newest ask (its record and time) still waits on, `approval` or `user_input`, while its
+        transcript (the session's `main` marks, or the subagent's beside it) has no dated line newer than the ask;
+        None once it has; False when that transcript can't be read or the asker's id isn't one."""
+        from pathlib import Path
+        if agent is None:
+            marks = main
+        elif isinstance(agent, str) and AGENT_ID.fullmatch(agent):
+            marks = transcript_marks(str(Path(transcript).with_suffix("")) + f"/subagents/agent-{agent}.jsonl")
+        else:
+            return False
+        if marks is None:
+            return False
+        row, at = ask
+        if marks[0] is None or marks[0] <= at:
+            return "user_input" if row.get("kind") == "Elicitation" or row.get("tool") == "AskUserQuestion" else "approval"
+        return None
+
+    def transcript_record(self, sid):
+        """The session's newest start record that names its transcript, or None."""
+        return self.store.latest("sessions/starts.jsonl", lambda r: r.get("provider") == "claude"
+                                 and r.get("session_id") == sid and isinstance(r.get("transcript"), str))
 
     def harness_version(self, session_key):
         """Claude Code's version running a live session, from the `version` on its transcript's newest line
@@ -982,8 +1039,7 @@ class ClaudeAdapter(TerminalProcesses):
         session_id = (session_key or "").split(":", 1)[-1].split("/", 1)[0]
         if not session_id or not self.liveness(f"claude:{session_id}").get("live") or "/" in (session_key or ""):
             return None
-        record = self.store.latest("sessions/starts.jsonl", lambda r: r.get("provider") == "claude"
-                                   and r.get("session_id") == session_id and isinstance(r.get("transcript"), str))
+        record = self.transcript_record(session_id)
         if not record:
             return None
         for line in tail_records(record["transcript"]):
@@ -994,24 +1050,144 @@ class ClaudeAdapter(TerminalProcesses):
 
     def context(self, session_key):
         """The context use of the session's latest reply, from the end of the transcript its latest start
-        record names: the sum of CONTEXT_FIELDS in that reply's `message.usage`. The transcript has no limit,
-        so `limit` is null; none is inferred from the model. None when no reply with usage is found."""
+        record names (`reply_context`). None when no reply with usage is found."""
         session_id = (session_key or "").split(":", 1)[-1].split("/", 1)[0]
-        record = self.store.latest("sessions/starts.jsonl", lambda r: r.get("provider") == "claude"
-                                   and r.get("session_id") == session_id and isinstance(r.get("transcript"), str))
+        record = self.transcript_record(session_id)
+        return reply_context(record["transcript"], self.CONTEXT_FIELDS) if record else None
+
+    def spawned(self, session_key):
+        """The subagents a live session spawned, newest first, at most the newest ten, each from its own files
+        beside the session's transcript, `subagents/agent-<id>`: its `meta.json` gives `kind` (`agentType`) and
+        `label` (`description`), its transcript's first dated line `started_at` and `cwd`, and its newest reply
+        `context`. A foreground one ended when the session's transcript holds the result of the tool call that
+        started it (`toolUseId`); a background one, at its own last line once it has stopped (`subagents`). A running
+        one is `blocked` while its newest ask waits, else `working`. Subagents don't
+        spawn agents of their own here: each is the session's. A failed read is no rows, with a warning."""
+        if not session_key or "/" in session_key:
+            return []
+        sid = session_key.split(":", 1)[-1]
+        try:
+            return self.subagents(sid, session_key)
+        except (OSError, ValueError) as exc:
+            self.store.warnings.append(f"The subagents of Claude session {sid} couldn't be read: {exc}")
+            return []
+
+    def subagents(self, sid, session_key):
+        """`spawned`'s rows. Whether an agent runs in the background is its `meta.json`'s `requestShape`; in an older
+        record without one, how it was launched (`results`). `finished: true` there says it has stopped: the key is
+        absent while it runs, and again while a resumed one runs. Older records never have the key, so without it a
+        background agent has stopped when the session's newest notice of its end (`end_notice`) is no older than the
+        agent's own last line. Claude writes that notice just after the last line, and a resumed run adds lines newer
+        than the notice of the run before, so one rule serves both.
+        `end_status` is that notice's status for a background agent (NOTICE_STATUSES), and null when the newest
+        notice is an earlier run's or there is none; for a foreground one it is `completed` when its call's result
+        says so (`toolUseResult`), and null otherwise: how a failed or interrupted one reads isn't known."""
+        from pathlib import Path
+        from . import activity_reading, head_records, newest_spawned, utc_time
+        record = self.transcript_record(sid)
         if not record:
-            return None
-        for line in tail_records(record["transcript"]):
-            message = line.get("message")
-            if line.get("type") != "assistant" or line.get("isSidechain") or not isinstance(message, dict):
+            return []
+        transcript = record["transcript"]
+        folder = Path(str(Path(transcript).with_suffix(""))) / "subagents"
+        if not folder.is_dir():
+            return []
+        found = []
+        for meta_path in folder.glob("agent-*.meta.json"):
+            agent = meta_path.name[len("agent-"):-len(".meta.json")]
+            if not AGENT_ID.fullmatch(agent):
                 continue
-            usage = message.get("usage")
-            if message.get("model") == "<synthetic>" or not isinstance(usage, dict):
-                continue
-            counts = [usage.get(field, 0) for field in self.CONTEXT_FIELDS]
-            if all(type(count) is int and count >= 0 for count in counts) and sum(counts):
-                return context_use(sum(counts), None, message.get("model"), line.get("timestamp"))
-        return None
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = None
+            meta = meta if isinstance(meta, dict) else {}
+            path = str(folder / f"agent-{agent}.jsonl")
+            started, cwd = None, None
+            for line in head_records(path):
+                started = utc_time(line.get("timestamp"))
+                if started:
+                    cwd = text_or_none(line.get("cwd"))
+                    break
+            found.append({"session_key": f"{session_key}/{agent}", "spawned_by": session_key,
+                          "kind": text_or_none(meta.get("agentType")), "label": text_or_none(meta.get("description")),
+                          "started_at": started, "ended_at": None, "cwd": cwd, "agent": agent, "path": path,
+                          "tool_use": text_or_none(meta.get("toolUseId")), "shape": text_or_none(meta.get("requestShape")),
+                          "finished": meta.get("finished") is True})
+        kept = newest_spawned(found, session_key)
+        # An agent known to run in the background needs only its newest notice, not its launch.
+        ended, launched = self.results(transcript, {row["tool_use"]: row["started_at"] for row in kept if row["tool_use"]},
+                                       {row["agent"]: row["tool_use"] if row["shape"] == "background" else None for row in kept})
+        basis = self.activity_basis(sid)
+        for row in kept:
+            agent, path, tool_use = row.pop("agent"), row.pop("path"), row.pop("tool_use")
+            shape, finished = row.pop("shape"), row.pop("finished")
+            last = next(filter(None, (utc_time(line.get("timestamp")) for line in tail_records(path))), None)
+            # One started in the foreground may have moved to the background: its result is then a launch's.
+            if shape == "background" or tool_use in launched:
+                notice, status = ended.get(agent, (None, None))
+                current = notice is not None and (last is None or notice >= last)
+                stopped = finished or current
+                row["ended_at"], row["end_status"] = last if stopped else None, NOTICE_STATUSES.get(status) if current else None
+            else:
+                # A finished one whose call isn't in the session's transcript (another subagent made it) ended too.
+                at, status = ended.get(tool_use, (None, None))
+                row["ended_at"] = at or (last if finished else None)
+                row["end_status"] = "completed" if status == "completed" else None
+                stopped = finished or row["ended_at"] is not None
+            row["context"] = reply_context(path, self.CONTEXT_FIELDS, sidechain=True)
+            row["activity"] = None
+            if not stopped and basis is not None:
+                ask = basis["asks"].get(agent)
+                wait = self.waiting(transcript, agent, ask) if ask else None
+                if wait is not False:
+                    row["activity"] = activity_reading("blocked", [wait]) if wait else activity_reading("working")
+        return kept
+
+    @staticmethod
+    def results(transcript, started, agents=None):
+        """From the session's transcript, read back from its end: when each tool call in `started` (its id: its
+        agent's start) first got its result and, by agent id, when each of `agents` was last said to have stopped
+        (`end_notice`), each with the status given, or None; and which of the calls launched an agent in the
+        background. Such a call's result comes at once and only acknowledges the launch (`toolUseResult` with `isAsync` or `async_launched`), so it isn't an
+        end. The call's input may say `run_in_background` (true, or the text "true"), but needn't: background is
+        Claude's default. Only lines naming a tool are parsed, and the read stops once every call is found, or once
+        lines are older than every unfound call's agent start by more than RESULT_SLACK: a call is written just
+        before its agent starts, and its result and any notice after. `agents` gives each agent's call when its
+        newest notice is all it needs, which then counts as found, else None."""
+        from datetime import timedelta
+        from . import utc_time
+        ended, background, found, agents = {}, set(), set(), agents or {}
+        if not started:
+            return ended, background
+        slack = timedelta(seconds=RESULT_SLACK)
+        for line in tail_records(transcript, None, needle=b"tool"):  # tool_use, tool_result, <tool-use-id>
+            unfound = [utc_time(started[call]) for call in started if call not in found]
+            if not unfound:
+                break
+            at = utc_time(line.get("timestamp"))
+            if at and None not in unfound and datetime.fromisoformat(at) + slack < min(map(datetime.fromisoformat, unfound)):
+                break
+            agent, status = end_notice(line) or (None, None)
+            if agent in agents and agent not in ended:  # read back: the newest notice wins
+                ended[agent] = (at, status)
+                found.add(agents[agent])
+            message, outcome = line.get("message"), line.get("toolUseResult")
+            outcome = outcome if isinstance(outcome, dict) else {}
+            acknowledged = outcome.get("isAsync") is True or outcome.get("status") == "async_launched"
+            content = message.get("content") if isinstance(message, dict) else None
+            for part in content if isinstance(content, list) else []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_result" and part.get("tool_use_id") in started:
+                    if acknowledged:
+                        background.add(part["tool_use_id"])
+                        continue
+                    ended[part["tool_use_id"]] = (at, text_or_none(outcome.get("status")))  # read back: the first result wins
+                elif part.get("type") == "tool_use" and part.get("id") in started:
+                    found.add(part["id"])
+                    if isinstance(part.get("input"), dict) and part["input"].get("run_in_background") in (True, "true"):
+                        background.add(part["id"])
+        return ended, background
 
     def tmux_start(self, event):
         """The start hook's window name write, on every source but `fork`, for the pane in its start record."""

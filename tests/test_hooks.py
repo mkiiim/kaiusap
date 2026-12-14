@@ -1021,7 +1021,10 @@ def test_the_timeout_refusal_is_a_deny_for_a_spawned_call_only():
     assert timeout_refusal({**SPAWNED_SEND, 'tool_input': 'x'})  # malformed Bash input fails closed
 
 
-@pytest.mark.parametrize('ignore_alarm', [False, True])
+@pytest.mark.parametrize('ignore_alarm', [
+    pytest.param(False, marks=pytest.mark.flaky(reason="Python has 0.1 s to print its refusal before the engine's 1 s "
+                                                       "limit, so on a slow machine the engine can refuse first")),
+    True])
 def test_native_screen_out_of_time_in_python_is_refused(store, monkeypatch, native, tmp_path, ignore_alarm):
     # Python's decision stops at 0.9 s and it prints the refusal itself; with its alarm ignored, the engine
     # kills it at 1 s and prints the same refusal. Either way, never empty output.

@@ -512,6 +512,24 @@ def test_activity_is_none_or_a_reading_and_none_when_not_live(provider, fixture,
     assert (found and found["state"]) == getattr(fixture, "ACTIVITY", None)
 
 
+def test_spawned_is_a_list_of_rows_under_the_session(provider, fixture, world, store):
+    """`spawned` never raises and gives at most ten agents, each keyed under the session it was asked for and
+    linked into it; none for a spawned agent's key, or for a session the provider has never heard of."""
+    from kaiusap.adapters import SPAWNED_LIMIT
+    world.reachable()
+    start(fixture, world)
+    session = key(provider, world)
+    for probe in (session, f"{provider}:00000000-0000-0000-0000-000000000000", key(provider, world, True)):
+        world.adapter.reset()
+        found = world.adapter.spawned(probe)
+        assert isinstance(found, list) and len(found) <= SPAWNED_LIMIT
+        if probe != session:
+            assert found == []
+        for row in found:
+            assert row["session_key"].startswith(session + "/") and row["spawned_by"]
+            assert row["spawned_by"] == session or row["spawned_by"] in {r["session_key"] for r in found}
+
+
 # ----- mirror and retire ------------------------------------------------------------------------
 
 
