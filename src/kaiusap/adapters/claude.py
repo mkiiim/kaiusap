@@ -1059,10 +1059,10 @@ class ClaudeAdapter(TerminalProcesses):
         """The subagents a live session spawned, newest first, at most the newest ten, each from its own files
         beside the session's transcript, `subagents/agent-<id>`: its `meta.json` gives `kind` (`agentType`) and
         `label` (`description`), its transcript's first dated line `started_at` and `cwd`, and its newest reply
-        `context`. A foreground one ended when the session's transcript holds the result of the tool call that
+        `context`. A foreground one ended when its parent's transcript holds the result of the tool call that
         started it (`toolUseId`); a background one, at its own last line once it has stopped (`subagents`). A running
-        one is `blocked` while its newest ask waits, else `working`. Subagents don't
-        spawn agents of their own here: each is the session's. A failed read is no rows, with a warning."""
+        one is `blocked` while its newest ask waits, else `working`. A subagent started by another names that one as
+        its parent (`parentAgentId`); any other is the session's. A failed read is no rows, with a warning."""
         if not session_key or "/" in session_key:
             return []
         sid = session_key.split(":", 1)[-1]
@@ -1081,7 +1081,12 @@ class ClaudeAdapter(TerminalProcesses):
         than the notice of the run before, so one rule serves both.
         `end_status` is that notice's status for a background agent (NOTICE_STATUSES), and null when the newest
         notice is an earlier run's or there is none; for a foreground one it is `completed` when its call's result
-        says so (`toolUseResult`), and null otherwise: how a failed or interrupted one reads isn't known."""
+        says so (`toolUseResult`), and null otherwise: how a failed or interrupted one reads isn't known.
+        A subagent whose `meta.json` names another subagent of the session as `parentAgentId` was started by that one:
+        it is spawned by that one's key, and that one's own transcript, not the session's, holds its call, its result
+        and the acknowledgement of its launch; its end notice is still the session's. A result written there has no
+        `toolUseResult`, so its `end_status` is null. A `parentAgentId` naming no subagent here leaves the agent the
+        session's."""
         from pathlib import Path
         from . import activity_reading, head_records, newest_spawned, utc_time
         record = self.transcript_record(sid)
@@ -1112,15 +1117,40 @@ class ClaudeAdapter(TerminalProcesses):
                           "kind": text_or_none(meta.get("agentType")), "label": text_or_none(meta.get("description")),
                           "started_at": started, "ended_at": None, "cwd": cwd, "agent": agent, "path": path,
                           "tool_use": text_or_none(meta.get("toolUseId")), "shape": text_or_none(meta.get("requestShape")),
-                          "finished": meta.get("finished") is True})
+                          "finished": meta.get("finished") is True, "parent": text_or_none(meta.get("parentAgentId"))})
+        parents = {row["agent"]: row.pop("parent") for row in found}
+        for row in found:
+            # A parent counts only when the chain of parents from it ends at an agent of the session's own; one
+            # naming no subagent here, or a loop, leaves the agent the session's.
+            parent, seen = parents[row["agent"]], {row["agent"]}
+            ancestor = parent
+            while ancestor in parents and ancestor not in seen:
+                seen.add(ancestor)
+                ancestor = parents[ancestor]
+            if parent in parents and ancestor not in parents:
+                row["spawned_by"], row["source"] = f"{session_key}/{parent}", str(folder / f"agent-{parent}.jsonl")
+            else:
+                row["source"] = transcript
         kept = newest_spawned(found, session_key)
-        # An agent known to run in the background needs only its newest notice, not its launch.
+        # Every end notice is in the session's transcript, so it is read for every agent, and every agent's start bounds
+        # that read. An agent known to run in the background needs only its newest notice, not its launch. A call
+        # another subagent made is read from that one's transcript alone.
         ended, launched = self.results(transcript, {row["tool_use"]: row["started_at"] for row in kept if row["tool_use"]},
                                        {row["agent"]: row["tool_use"] if row["shape"] == "background" else None for row in kept})
+        for row in kept:
+            if row["source"] != transcript:
+                ended.pop(row["tool_use"], None)
+                launched.discard(row["tool_use"])
+        for source in dict.fromkeys(row["source"] for row in kept if row["source"] != transcript):
+            these, background = self.results(source, {row["tool_use"]: row["started_at"] for row in kept if row["tool_use"]
+                                                      and row["source"] == source and row["shape"] != "background"})
+            ended.update(these)
+            launched |= background
         basis = self.activity_basis(sid)
         for row in kept:
             agent, path, tool_use = row.pop("agent"), row.pop("path"), row.pop("tool_use")
             shape, finished = row.pop("shape"), row.pop("finished")
+            row.pop("source")
             last = next(filter(None, (utc_time(line.get("timestamp")) for line in tail_records(path))), None)
             # One started in the foreground may have moved to the background: its result is then a launch's.
             if shape == "background" or tool_use in launched:
@@ -1129,7 +1159,7 @@ class ClaudeAdapter(TerminalProcesses):
                 stopped = finished or current
                 row["ended_at"], row["end_status"] = last if stopped else None, NOTICE_STATUSES.get(status) if current else None
             else:
-                # A finished one whose call isn't in the session's transcript (another subagent made it) ended too.
+                # A finished one whose call isn't in its parent's transcript ended too.
                 at, status = ended.get(tool_use, (None, None))
                 row["ended_at"] = at or (last if finished else None)
                 row["end_status"] = "completed" if status == "completed" else None
@@ -1145,15 +1175,16 @@ class ClaudeAdapter(TerminalProcesses):
 
     @staticmethod
     def results(transcript, started, agents=None):
-        """From the session's transcript, read back from its end: when each tool call in `started` (its id: its
-        agent's start) first got its result and, by agent id, when each of `agents` was last said to have stopped
-        (`end_notice`), each with the status given, or None; and which of the calls launched an agent in the
-        background. Such a call's result comes at once and only acknowledges the launch (`toolUseResult` with `isAsync` or `async_launched`), so it isn't an
-        end. The call's input may say `run_in_background` (true, or the text "true"), but needn't: background is
-        Claude's default. Only lines naming a tool are parsed, and the read stops once every call is found, or once
-        lines are older than every unfound call's agent start by more than RESULT_SLACK: a call is written just
-        before its agent starts, and its result and any notice after. `agents` gives each agent's call when its
-        newest notice is all it needs, which then counts as found, else None."""
+        """From a transcript (the session's, or a subagent's for the agents it started), read back from its end:
+        when each tool call in `started` (its id: its agent's start) first got its result and, by agent id, when
+        each of `agents` was last said to have stopped (`end_notice`), each with the status given, or None; and
+        which of the calls launched an agent in the background. Such a call's result comes at once and only
+        acknowledges the launch (`toolUseResult` with `isAsync` or `async_launched`), so it isn't an end. The call's
+        input may say `run_in_background` (true, or the text "true"), but needn't: background is Claude's default.
+        Only lines naming a tool are parsed, and the read stops once every call is found, or once lines are older
+        than every unfound call's agent start by more than RESULT_SLACK: a call is written just before its agent
+        starts, and its result and any notice after. `agents` gives each agent's call when its newest notice is all
+        it needs, which then counts as found, else None."""
         from datetime import timedelta
         from . import utc_time
         ended, background, found, agents = {}, set(), set(), agents or {}
