@@ -328,3 +328,134 @@ def test_end_status_is_null_whenever_ended_at_is(store):
                  agent("unsaid", 3, ended_at="2026-12-11T10:05:00.000Z")])
     rows = {row["session_key"]: row["end_status"] for row in sessions(store, stub)["sessions"]}
     assert rows == {LIVE: None, IDLE: None, f"{LIVE}/running": None, f"{LIVE}/done": "stopped", f"{LIVE}/unsaid": None}
+
+
+# ----- a subagent started by another subagent ----------------------------------------------------------------------
+
+LEAD, CHILD = "a0lead", "a0child"
+LEAD_CALL, CHILD_CALL = "toolu_lead", "toolu_child"
+
+
+def lines(*records):
+    return "".join(json.dumps(record) + "\n" for record in records)
+
+
+def lead_call(second, call=CHILD_CALL):
+    """The lead subagent's own line calling the Agent tool, as Claude writes it in the lead's transcript."""
+    return {**own(second, content=[{"type": "tool_use", "id": call, "name": "Agent",
+                                    "input": {"description": "child", "prompt": "p"}}]), "agentId": LEAD}
+
+
+def lead_result(second, outcome=None, call=CHILD_CALL):
+    """The child's result in the lead's transcript: a nested foreground result carries no `toolUseResult`."""
+    line = {**own(second, "user", [{"type": "tool_result", "tool_use_id": call, "content": "report"}]), "agentId": LEAD}
+    return {**line, "toolUseResult": outcome} if outcome is not None else line
+
+
+@pytest.fixture
+def nested(store, tmp_path, monkeypatch):
+    """The rows of a session's subagents: `agents` maps an id to (its meta.json, its own lines); the session's
+    transcript is `session`."""
+    from kaiusap.adapters.claude import ClaudeAdapter
+    adapter = ClaudeAdapter(store)
+    transcript = tmp_path / "s.jsonl"
+    folder = tmp_path / "s" / "subagents"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(adapter, "transcript_record", lambda sid: {"transcript": str(transcript)})
+    monkeypatch.setattr(adapter, "activity_basis", lambda sid: {"asks": {}})
+
+    def rows(session, agents):
+        transcript.write_text(lines(*session))
+        for name, (meta, own_lines) in agents.items():
+            (folder / f"agent-{name}.jsonl").write_text(lines(*own_lines))
+            (folder / f"agent-{name}.meta.json").write_text(json.dumps({"agentType": "general-purpose", **meta}))
+        return {row["session_key"].rsplit("/", 1)[1]: row for row in adapter.spawned("claude:s")}
+
+    rows.adapter = adapter
+    return rows
+
+
+def lead(*extra, **meta):
+    """A background lead subagent, started at second 2, finished, that started the child at second 3."""
+    return ({"description": "lead", "toolUseId": LEAD_CALL, "spawnDepth": 1, "requestShape": "background",
+             "finished": True, **meta}, [own(2, "user"), *extra])
+
+
+def child(own_lines, **meta):
+    return ({"description": "child", "toolUseId": CHILD_CALL, "parentAgentId": LEAD, "spawnDepth": 2, **meta},
+            [{**line, "agentId": CHILD} for line in own_lines])
+
+
+LEAD_SESSION = [agent_call(1.9), acknowledged(2.015)]
+
+
+def test_a_nested_foreground_claude_subagent_names_its_lead_and_ends_at_its_result_there(nested):
+    running = nested(LEAD_SESSION, {LEAD: lead(lead_call(3)), CHILD: child([own(3.1, "user"), own(5)], requestShape="foreground")})
+    assert running[CHILD]["spawned_by"] == f"claude:s/{LEAD}" and running[LEAD]["spawned_by"] == "claude:s"
+    assert (running[CHILD]["ended_at"], running[CHILD]["end_status"], running[CHILD]["activity"]["state"]) == (
+        None, None, "working")
+    done = nested(LEAD_SESSION, {LEAD: lead(lead_call(3), lead_result(9.5)),
+                                 CHILD: child([own(3.1, "user"), *END_TURN], requestShape="foreground", finished=True)})
+    # Its result in the lead's transcript is its end; it carries no `toolUseResult`, so how it ended isn't said.
+    assert (done[CHILD]["ended_at"], done[CHILD]["end_status"], done[CHILD]["activity"]) == (stamp(9.5), None, None)
+    # The session's transcript doesn't hold that call: a result there for the same id isn't read.
+    elsewhere = nested([*LEAD_SESSION, call_result(7, {"status": "completed"}, CHILD_CALL)],
+                       {LEAD: lead(lead_call(3)), CHILD: child([own(3.1, "user"), own(5)], requestShape="foreground")})
+    assert elsewhere[CHILD]["ended_at"] is None
+
+
+def test_a_nested_background_claude_subagent_ends_with_its_notice_in_the_sessions_transcript(nested):
+    # Its launch is acknowledged in the lead's transcript; its end notice is the session's, as for any subagent.
+    launched = [lead_call(3), lead_result(3.05, {"isAsync": True, "status": "async_launched", "agentId": CHILD})]
+    agents = {LEAD: lead(*launched), CHILD: child([own(3.1, "user"), *END_TURN])}  # an older record: no shape, no finished
+    running = nested(LEAD_SESSION, agents)
+    assert (running[CHILD]["spawned_by"], running[CHILD]["ended_at"], running[CHILD]["activity"]["state"]) == (
+        f"claude:s/{LEAD}", None, "working")
+    done = nested([*LEAD_SESSION, notice(9.01, CHILD_CALL, CHILD, "<status>killed</status>")], agents)
+    assert (done[CHILD]["ended_at"], done[CHILD]["end_status"]) == (stamp(9), "stopped")
+    shaped = nested([*LEAD_SESSION, notice(9.01, CHILD_CALL, CHILD)],
+                    {LEAD: lead(lead_call(3)), CHILD: child([own(3.1, "user"), *END_TURN], requestShape="background")})
+    assert (shaped[CHILD]["ended_at"], shaped[CHILD]["end_status"]) == (stamp(9), "completed")
+
+
+@pytest.mark.parametrize("named", ["a0nobody", None, CHILD], ids=["unknown", "none", "itself"])
+def test_a_parent_agent_id_naming_no_other_subagent_leaves_it_the_sessions(nested, named):
+    meta = {"parentAgentId": named} if named else {}
+    session = [*LEAD_SESSION, {**agent_call(2.9), "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": CHILD_CALL, "name": "Agent", "input": {}}]}}, call_result(9.5, {"status": "completed"}, CHILD_CALL)]
+    found = nested(session, {LEAD: lead(), CHILD: ({"description": "child", "toolUseId": CHILD_CALL, "requestShape": "foreground",
+                                                    **meta}, [{**own(3.1, "user"), "agentId": CHILD}, own(5)])})
+    # The session's own: spawned by it, and its call and result read from its transcript.
+    assert (found[CHILD]["spawned_by"], found[CHILD]["ended_at"], found[CHILD]["end_status"]) == (
+        "claude:s", stamp(9.5), "completed")
+
+
+def test_a_loop_of_parent_agent_ids_leaves_its_agents_and_theirs_the_sessions(nested):
+    # The lead and the child name each other; a third names the child. None of their chains ends at an agent of the
+    # session's own, so all three are the session's and none is left out.
+    third = ({"description": "third", "parentAgentId": CHILD, "requestShape": "background"},
+             [{**own(4, "user"), "agentId": "a0third"}])
+    found = nested(LEAD_SESSION, {LEAD: lead(lead_call(3), parentAgentId=CHILD), CHILD: child([own(3.1, "user"), own(5)]),
+                                  "a0third": third})
+    assert {name: row["spawned_by"] for name, row in found.items()} == {
+        LEAD: "claude:s", CHILD: "claude:s", "a0third": "claude:s"}
+
+
+def test_sessions_lists_a_nested_claude_subagent_with_its_lead_within_the_ten(store, nested):
+    # Twelve newer subagents of the session's own and an old lead whose child is the newest of all.
+    others = {f"a0other{n:02d}": ({"description": f"o{n}", "requestShape": "background", "finished": True},
+                                  [{**own(20 + n, "user"), "agentId": f"a0other{n:02d}"}]) for n in range(12)}
+    nested(LEAD_SESSION, {LEAD: lead(lead_call(40)), CHILD: child([own(40.1, "user"), own(41)], requestShape="foreground"),
+                          **others})
+    adapter = nested.adapter
+
+    class Live(Stub):
+        def spawned(self, session_key):
+            return adapter.spawned("claude:s") if session_key == LIVE else []
+
+    rows = sessions(store, Live())["sessions"]
+    spawned = [row for row in rows if row["spawned_by"]]
+    keys = [row["session_key"].rsplit("/", 1)[1] for row in spawned]
+    assert len(spawned) == SPAWNED_LIMIT and keys[0] == CHILD and LEAD in keys
+    by_key = {row["session_key"]: row for row in rows}
+    assert by_key[spawned[0]["spawned_by"]]["label"] == "lead"
