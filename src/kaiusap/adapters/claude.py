@@ -11,7 +11,7 @@ import os
 import re
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, text_or_none, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, in_directory, tail_records, text_or_none, tmux
 from .shell import bash_verbs
 from .daemon import linux_start_time, time_locale_env, windows_args, windows_facts
 from .terminal import TerminalProcesses
@@ -741,7 +741,7 @@ class ClaudeAdapter(TerminalProcesses):
                     "detached": status["detached"], "note": DESKTOP_NOTE}
         resume = "claude --resume " + shlex.quote(sid)
         command = tmux.attach_command(tmux.attach_pane(panes)["tmux_session"]) if panes else (
-            (f"cd {shlex.quote(cwd)} && {resume}" if cwd else resume) if where in {"not_running", "not_in_tmux"} else
+            (in_directory(cwd, resume) if cwd else resume) if where in {"not_running", "not_in_tmux"} else
             "claude attach " + shlex.quote(entry["id"]) if where == "background" and entry.get("id") else None)
         return {"cwd": cwd,
                 "name": entry.get("name"), "where": where, "tmux_panes": panes, "hosts": [], "command": command,
@@ -827,7 +827,7 @@ class ClaudeAdapter(TerminalProcesses):
         command = "claude --resume " + shlex.quote(sid)
         directory = last_directory(self.store, session_key)
         if directory and cwd and os.path.normpath(directory) != os.path.normpath(cwd):
-            command = f"cd {shlex.quote(directory)} && {command}"
+            command = in_directory(directory, command)
         return command
 
     def name_fresh(self, event, handle, name):

@@ -146,6 +146,19 @@ def tail_records(path, limit=TAIL_LIMIT, step=TAIL_STEP, needle=None):
         return
 
 
+def in_directory(directory, command, windows=None):
+    """`command` run from `directory`, as a line the user pastes into a terminal: `cd <directory> && <command>`
+    with POSIX quoting; on native Windows PowerShell's form, `cd -ErrorAction Stop '<directory>'; <command>`, the
+    directory in single quotes with each `'` doubled. Windows PowerShell 5.1, the one Windows ships with, has no
+    `&&`, and `-ErrorAction Stop` keeps `command` from running when the `cd` fails. `windows`: native Windows or
+    not, by default this machine."""
+    from .. import system
+    if system.WINDOWS if windows is None else windows:
+        return "cd -ErrorAction Stop '" + directory.replace("'", "''") + "'; " + command
+    import shlex
+    return f"cd {shlex.quote(directory)} && {command}"
+
+
 def text_or_none(value):
     """A non-empty string as it is, anything else None."""
     return value if isinstance(value, str) and value else None

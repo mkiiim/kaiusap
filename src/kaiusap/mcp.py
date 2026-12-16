@@ -204,6 +204,12 @@ def call(provider, tool, given, meta):
         error = store_error(exc)
     except Error as exc:
         error = exc
+    except Exception as exc:
+        # A fault in kaiusap itself still answers as kaiusap, with the reinstall warning below when there is one,
+        # instead of the provider's bare "Internal server error". The traceback goes to the server's log.
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        error = Error(f"Something went wrong inside kaiusap ({type(exc).__name__}: {exc}).")
     finally:
         if providers is not None:
             providers.finish(catch_up=False)  # a lookup that ended the call early leaves no connection open
@@ -246,6 +252,7 @@ def serve(provider):
         return types.CallToolResult(content=[types.TextContent(text=text)], structured_content=structured, is_error=failed)
 
     from . import build
+    build.load()  # every module now, so a reinstall under this server can't mix two builds in it
     build.running()  # the build this server loaded, read before any reinstall can change the files
     server = Server("kaiusap", version=version(), instructions=instructions(),
                     on_list_tools=list_tools, on_call_tool=call_tool)
