@@ -1940,6 +1940,9 @@ T4 = "019a1b2c-4444-7000-8000-000000000004"
 T5 = "019a1b2c-6666-7000-8000-000000000006"
 PANE = "4321@1793606400:%1"
 PANE2 = "4321@1793606400:%2"
+# Fake process ids above Linux's largest possible pid (2**22): the hook reads a process's start time from
+# /proc on Linux, which must never find a real process under a fake one.
+SHELL_PID, SHELL2_PID, CODEX_PID, CODEX2_PID = 4194401, 4194402, 4194411, 4194412
 
 
 class Terminal:
@@ -1989,7 +1992,7 @@ if args[:1] == ["-t"] and len(args) > 1:
 
     # ----- the fakes ---------------------------------------------------------------------------------
 
-    def pane(self, pane_id, title, tty="ttys001", session="work", attached=1, pane_pid=100):
+    def pane(self, pane_id, title, tty="ttys001", session="work", attached=1, pane_pid=SHELL_PID):
         """A tmux pane (its eight fields), replacing one with the same id."""
         self.rows[pane_id] = (pane_id, session, str(attached), str(pane_pid), "/dev/" + tty, "4321", "1793606400", title)
         self.panes.write_text("".join("\t".join(row) + "\n" for row in self.rows.values()))
@@ -1999,7 +2002,7 @@ if args[:1] == ["-t"] and len(args) > 1:
         row = self.rows[pane_id]
         return self.pane(pane_id, title, tty=row[4][5:], session=row[1], attached=int(row[2]), pane_pid=int(row[3]))
 
-    def codex(self, tty="ttys001", pid=200, ppid=100, started=-60, args="codex"):
+    def codex(self, tty="ttys001", pid=CODEX_PID, ppid=SHELL_PID, started=-60, args="codex"):
         """The pane's Codex terminal process, started `started` seconds from now (`ps -t <tty>`)."""
         (self.dir / f"ps-{tty}").write_text(f"{pid} {ppid} {pid} {pid} S+ {lstart(started)} {args}\n")
 
@@ -2453,9 +2456,9 @@ def test_checklist_a_prompted_thread_holding_nothing_stops_the_walk(world):
 def two_panes(world, first, second, prompted=True):
     """Panes %1 and %2, each with its own Codex, showed `first` and `second`; both now show T2."""
     world.pane("%1", f"Codex | {first}")
-    world.pane("%2", f"Codex | {second}", tty="ttys002", pane_pid=101)
+    world.pane("%2", f"Codex | {second}", tty="ttys002", pane_pid=SHELL2_PID)
     world.codex()
-    world.codex(tty="ttys002", pid=300, ppid=101)
+    world.codex(tty="ttys002", pid=CODEX2_PID, ppid=SHELL2_PID)
     for thread in dict.fromkeys((first, second)):
         world.prompt(thread) if prompted else world.verb(thread, "whoami")
     world.title("%1", f"Codex | {T2}")
@@ -2529,11 +2532,11 @@ def test_checklist_a_start_out_of_time_while_reading_panes_still_gives_the_sessi
     # line is still given, with nothing else ("Couldn't follow": with no holder identified, nothing is said).
     # The pane listing is slow, pane %1's `ps` never answers, so the deadline passes before pane %2's is read.
     world.pane("%1", f"Codex | {T2}")
-    world.pane("%2", f"Codex | {T2}", tty="ttys002", pane_pid=101)
+    world.pane("%2", f"Codex | {T2}", tty="ttys002", pane_pid=SHELL2_PID)
     world.daemon.loaded.remove(T2)
     world.verb(T1, "whoami")  # pane %1's latest line, as the late hook will see it: no process, no loaded thread
     world.daemon.loaded.append(T2)
-    world.codex(tty="ttys002", pid=300, ppid=101)
+    world.codex(tty="ttys002", pid=CODEX2_PID, ppid=SHELL2_PID)
     (world.dir / "ps-ttys001.hangs").write_text("")
     (world.dir / "tmux-slow").write_text("1.5")
     assert world.start(T2, "clear") == ""
