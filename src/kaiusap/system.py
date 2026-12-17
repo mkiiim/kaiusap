@@ -615,7 +615,7 @@ def _module_api():
     return _modules
 
 
-def _program(pid):
+def program_path(pid):
     """The full path of the running process's program, asked with the least access there is; None when refused."""
     with _opened(pid) as handle:
         if not handle:
@@ -659,7 +659,7 @@ def processes_using(folders):
         if code == _GONE:
             continue
         if code in (_ACCESS_DENIED, _NO_ACCESS):
-            program = _program(pid)
+            program = program_path(pid)
             if program:
                 note(pid, name, program)
             continue

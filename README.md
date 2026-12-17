@@ -146,7 +146,7 @@ Messages are still written while paused, and delivered to no one. Tell a session
 
 ### From a shell
 
-`kaiusap sessions` lists every session, with the command to get back to each one. A session in the Claude desktop app is listed as "in the Claude desktop app", and the [kAIusap map](https://github.com/mkiiim/kaiusap-map) opens it there. `kaiusap who` lists the handles, and `kaiusap setup` checks what's installed.
+`kaiusap sessions` lists every session and where it's open: a terminal, a tmux session, the background or the Claude desktop app. A session that nothing has open gets the command to get back to it, inside tmux on macOS and Linux. A session in the Claude desktop app is listed as "in the Claude desktop app", and the [kAIusap map](https://github.com/mkiiim/kaiusap-map) opens it there. `kaiusap who` lists the handles, and `kaiusap setup` checks what's installed.
 
 The [kAIusap map](https://github.com/mkiiim/kaiusap-map), a companion project, shows an interactive topology of your sessions and their communications in a browser.
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, in_directory, tail_records, text_or_none, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, UUID, Identity, context_use, in_directory, tail_records, text_or_none, tmux
 from .daemon import (Daemon, DaemonError, Deadline, RpcError, TURN_LIMIT, find_daemon, linux_start_time,
                      time_locale_env, windows_args, windows_facts)
 from ..errors import Error
@@ -22,7 +22,6 @@ from ..notice import notice, notice_id
 from ..store import decoded, now
 from .. import system
 
-UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 TITLE = re.compile(rf"(?<![0-9a-f-])(?:(?P<full>{UUID})|(?P<prefix>[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{5}})\.\.\.)(?![0-9a-f-])")
 ROLLOUT = re.compile(rf"rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-(?P<id>{UUID})(?:_|\.jsonl$)")
 PS_ROW = re.compile(r"^\s*(?P<pid>\d+)\s+(?P<ppid>\d+)\s+(?P<pgid>\d+)\s+(?P<tpgid>-?\d+)\s+(?P<stat>\S+)\s+"

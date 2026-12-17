@@ -15,6 +15,15 @@ def attach_command(session):
     return "tmux -L default attach -t '=" + session.replace("'", "'\\''") + "'"
 
 
+def new_session_command(name, directory, command):
+    """The line that runs `command` in a tmux session of its own, `name`, for a terminal on macOS or Linux: `-A`
+    attaches to a tmux session of that name if one exists, `-c` starts it in `directory` (left out when None).
+    Each word is POSIX-quoted, `command` as one word, so tmux gets it whole. Run inside tmux, tmux refuses to
+    nest it."""
+    import shlex
+    return shlex.join([*TMUX, "new-session", "-A", "-s", name, *(["-c", directory] if directory else []), command])
+
+
 def attach_pane(panes):
     """The pane whose tmux session `sessions`' attach line names: an attached one first."""
     return next((p for p in panes if p.get("attached")), panes[0]) if panes else None

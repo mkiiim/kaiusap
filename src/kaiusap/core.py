@@ -662,6 +662,8 @@ class Core:
             row["handle"] = held(bindings, key)
             row.setdefault("note", None)
             row.setdefault("hosts", [])
+            row.setdefault("surfaces", None)  # the live processes running it, from a provider that lists them
+            row.setdefault("open_in_app", None)  # the app to open a session nothing runs in, from a provider that has one
             row["formerly"] = formerly.get(key, [])
             row["harness_maker"] = self.provider.harness(key)  # who made the harness, never a guess
             try:
@@ -717,8 +719,8 @@ class Core:
         key = agent["session_key"]
         provider, rest = key.split(":", 1)
         return {"provider": provider, "session_id": rest.split("/", 1)[0], "session_key": key, "handle": None,
-                "cwd": agent.get("cwd"), "name": None, "where": None, "tmux_panes": [], "hosts": [], "command": None,
-                "trusted": None, "detached": False, "note": None, "formerly": [],
+                "cwd": agent.get("cwd"), "name": None, "where": None, "tmux_panes": [], "hosts": [], "surfaces": None,
+                "open_in_app": None, "command": None, "trusted": None, "detached": False, "note": None, "formerly": [],
                 "harness_maker": self.provider.harness(key), "harness_version": None,
                 "activity": agent.get("activity"), "context": agent.get("context"),
                 "spawned_by": agent.get("spawned_by"), "can_be_woken": False, "can_send": False,

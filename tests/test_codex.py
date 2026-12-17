@@ -630,6 +630,7 @@ def test_sessions_lists_a_loaded_thread_without_pane(store, providers, runner, a
     result = a.run("sessions", {})
     rows = {r["handle"]: r for r in result["sessions"]}
     assert rows["beta"]["where"] == "not_in_tmux" and rows["beta"]["command"].endswith(f"codex resume {rows['beta']['session_id']}")
+    assert rows["beta"]["surfaces"] is None and rows["beta"]["open_in_app"] is None  # Codex lists neither
     assert rows["beta"]["note"].startswith("Still open elsewhere: this attaches a second terminal to the same session, in the same process.")
     lines = render("sessions", result).splitlines()
     beta = [line for line in lines if line.startswith("beta  ")]
