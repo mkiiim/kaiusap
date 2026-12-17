@@ -28,6 +28,7 @@ from kaiusap.store import now
 from fake_inbox import FakeInbox  # noqa: E402
 from skips import no_tmux, unix_inbox  # noqa: E402
 from fake_program import fake_program  # noqa: E402
+from typed_lines import as_typed  # noqa: E402
 
 START = '2026-10-01T00:00:00Z'
 STAMP = datetime.fromisoformat(START.replace('Z', '+00:00')).astimezone().strftime('%a %b %d %H:%M:%S %Y')
@@ -531,7 +532,7 @@ def test_a_desktop_session_resumed_in_a_terminal_has_no_host(rig, store):
     start(store, **DESKTOP)
     start(store, source='resume', at='2026-11-01T00:00:05Z', entrypoint='cli')
     row = adapter.where('claude:old')
-    assert row['hosts'] == [] and row['where'] == 'not_running' and row['command'] == 'cd /fixture && claude --resume old'
+    assert row['hosts'] == [] and row['where'] == 'not_running' and row['command'] == as_typed('cd /fixture && claude --resume old')
 
 
 def test_a_host_id_of_another_form_gives_no_link(rig, store, monkeypatch):
@@ -561,7 +562,7 @@ def test_listing_and_who_with_teammates_and_failure(rig, store):
     assert {r['session_key'] for r in rows} == {'claude:old', 'claude:team'}
     assert rows[0]['cwd'] == '/live' and rows[0]['name'] == 'Provider title'
     assert rows[0]['where'] == 'not_in_tmux'  # no socket still running
-    assert rows[0]['command'] == 'cd /live && claude --resume old'
+    assert rows[0]['command'] == as_typed('cd /live && claude --resume old')
     assert rows[0]['note'] == ('Still open in another terminal: this opens the same session in a second process, '
                                'which may not see new turns in the other process.')
     providers = Providers({'claude': adapter}, store)
@@ -1145,7 +1146,7 @@ def test_an_inherited_tmux_pane_is_not_where_the_session_runs(rig, store, tmp_pa
         assert row['command'] == "tmux -L default attach -t '=work'"
     else:
         assert row['where'] == 'not_in_tmux' and row['tmux_panes'] == []
-        assert row['command'] == 'cd /fixture && claude --resume old'
+        assert row['command'] == as_typed('cd /fixture && claude --resume old')
         assert row['note'] == SECOND_PROCESS_NOTE
     assert row['detached'] is held
     assert not any('pane_pid' in pane for pane in row['tmux_panes'])
@@ -1158,7 +1159,17 @@ def test_sessions_resume_line_changes_to_the_directory(rig, store):
     run.rows = []
     row = Core(store, Identity(), Providers({'claude': adapter}, store)).run('sessions', {})['sessions'][0]
     assert row['where'] == 'not_running'
-    assert row['command'] == "cd '/work/my dir' && claude --resume gone"
+    assert row['command'] == as_typed("cd '/work/my dir' && claude --resume gone")
+
+
+def test_a_resume_line_is_written_for_powershell_on_windows():
+    """Windows PowerShell 5.1 has no `&&`: on Windows the line is `cd -ErrorAction Stop '<dir>'; <command>`, with
+    PowerShell's quoting, so a failed `cd` stops it; macOS and Linux keep `&&` and POSIX quoting."""
+    from kaiusap.adapters import in_directory
+    assert in_directory("/work/my dir", "claude --resume s", windows=False) == "cd '/work/my dir' && claude --resume s"
+    assert in_directory(r"C:\Users\me\it's", "codex resume t", windows=True) == (
+        r"cd -ErrorAction Stop 'C:\Users\me\it''s'; codex resume t")
+    assert in_directory("/plain", "x", windows=False) == "cd /plain && x"
 
 
 @pytest.mark.parametrize('job', ['job12345', None])

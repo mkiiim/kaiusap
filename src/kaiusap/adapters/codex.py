@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tail_records, text_or_none, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, in_directory, tail_records, text_or_none, tmux
 from .daemon import (Daemon, DaemonError, Deadline, RpcError, TURN_LIMIT, find_daemon, linux_start_time,
                      time_locale_env, windows_args, windows_facts)
 from ..errors import Error
@@ -561,7 +561,7 @@ class CodexAdapter:
         command = f"codex resume {shlex.quote(thread)}"
         directory = last_directory(self.store, session_key)
         if directory and not self.same_directory(directory, cwd):
-            command = f"cd {shlex.quote(directory)} && {command}"
+            command = in_directory(directory, command)
         return command
 
     def name_fresh(self, event, handle, name):
@@ -1056,7 +1056,8 @@ class CodexAdapter:
     def resume_line(row, cwd, thread, warning):
         """`sessions`' resume command and note: a `cd` when the directory is known, else the note says where."""
         import shlex
-        row["command"] = f"cd {shlex.quote(cwd)} && codex resume {shlex.quote(thread)}" if cwd else f"codex resume {shlex.quote(thread)}"
+        resume = f"codex resume {shlex.quote(thread)}"
+        row["command"] = in_directory(cwd, resume) if cwd else resume
         notes = [warning] if warning else []
         if not cwd:
             notes.append("(run it in the session's directory)")

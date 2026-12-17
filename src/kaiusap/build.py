@@ -17,7 +17,7 @@ def version():
     try:
         return installed("kaiusap")
     except PackageNotFoundError:
-        return "0.6.1"
+        return "0.6.2"
 
 
 def installed(record=None):
@@ -31,6 +31,18 @@ def installed(record=None):
     return {"version": version(), "commit": commit,
             "commit_date": data.get("commit_date") if commit and isinstance(data.get("commit_date"), str) else None,
             "dirty": data.get("dirty") if commit and isinstance(data.get("dirty"), bool) else None}
+
+
+def load():
+    """Import every kaiusap module now. A long-running server that imported a module only when a call first
+    needed it would, once kaiusap was reinstalled under it, load that module from the new files beside the old
+    ones it already holds, and fail on any name the two builds don't share."""
+    import importlib
+    import pkgutil
+    from . import __name__ as package, __path__ as path
+    for module in pkgutil.walk_packages(path, package + "."):
+        if module.name != package + ".__main__":  # running it is the command line itself
+            importlib.import_module(module.name)
 
 
 def running():

@@ -109,6 +109,39 @@ def test_every_mcp_result_carries_the_notice_after_a_reinstall(record, store, to
     assert version() == f"{build.version()}+34c325b"  # the server keeps reporting what it runs
 
 
+def test_loading_imports_every_module_of_the_package():
+    """A server imports all of kaiusap when it starts, so a reinstall under it never mixes two builds. Checked
+    in a fresh process, which has imported nothing yet."""
+    from pathlib import Path
+    import kaiusap
+    root = Path(kaiusap.__file__).parent
+    names = {"kaiusap." + ".".join(path.relative_to(root).with_suffix("").parts) for path in root.rglob("*.py")}
+    names = {name.removesuffix(".__init__") for name in names} - {"kaiusap.__main__"}
+    script = "import json, sys; from kaiusap import build; build.load(); print(json.dumps(sorted(sys.modules)))"
+    loaded = set(json.loads(subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout))
+    assert names <= loaded
+    assert "kaiusap.__main__" not in loaded
+
+
+def test_a_fault_in_kaiusap_answers_as_kaiusap_with_the_reinstall_notice(record, store, monkeypatch, capsys):
+    """A server whose files were replaced under it fails on a name the new files lack; the call still answers as
+    kaiusap, and says to restart, instead of the provider's bare "Internal server error"."""
+    from kaiusap import mcp
+    record()
+    build.running()
+    record(commit="4b1e9a0" + "0" * 33)
+    def mixed(store):
+        raise ImportError("cannot import name 'text_or_none' from 'kaiusap.adapters'")
+    monkeypatch.setattr(mcp.Providers, "default", staticmethod(mixed))
+    text, result, failed = mcp.call("claude", "who", {}, {})
+    assert failed and result["code"] == 1
+    assert result["error"] == ("kaiusap: Something went wrong inside kaiusap (ImportError: cannot import name "
+                               "'text_or_none' from 'kaiusap.adapters').")
+    assert any("restarting this session loads the installed one" in w for w in result["warnings"])
+    assert text.startswith(result["error"] + "\nWarning: This session's kaiusap server runs")
+    assert "ImportError" in capsys.readouterr().err
+
+
 def test_a_build_without_a_commit_a_version_or_at_all_is_still_named():
     assert build.label(None) == build.label({}) == "unknown"
     assert build.label({"version": None, "commit": None}) == "unknown (commit unknown)"

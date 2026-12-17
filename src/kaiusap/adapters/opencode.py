@@ -12,7 +12,7 @@ import re
 import shlex
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, text_or_none, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, in_directory, text_or_none, tmux
 from .. import system
 from ..system import run_command
 from .terminal import TerminalProcesses
@@ -537,7 +537,7 @@ class OpenCodeAdapter(TerminalProcesses):
         command = f"opencode -s {shlex.quote(session)}"
         directory = last_directory(self.store, session_key)
         if directory and cwd and os.path.normpath(directory) != os.path.normpath(cwd):
-            command = f"cd {shlex.quote(directory)} && {command}"
+            command = in_directory(directory, command)
         return command
 
     def name_fresh(self, event, handle, name):
@@ -848,7 +848,7 @@ class OpenCodeAdapter(TerminalProcesses):
         cwd = (record or {}).get("cwd") or last_directory(self.store, f"{PROVIDER}:{session}")
         row = {**empty, "cwd": cwd, "detached": status["detached"]}
         resume = f"opencode -s {shlex.quote(session)}"
-        resume = f"cd {shlex.quote(cwd)} && {resume}" if cwd else resume
+        resume = in_directory(cwd, resume) if cwd else resume
         if not record:
             return {**row, "where": "not_running", "command": resume}
         if not record.get("socket") or not Path(record["socket"]).exists():

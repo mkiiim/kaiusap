@@ -14,7 +14,7 @@ import os
 import time
 from datetime import datetime, timezone
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, in_directory, tmux
 from .. import system
 from ..system import run_command
 from .terminal import TerminalProcesses
@@ -786,7 +786,7 @@ class OpenCode2Adapter(TerminalProcesses):
         command = f"{load_settings(self.store)['opencode2_command']} --session {shlex.quote(session)}"
         directory = last_directory(self.store, session_key)
         if directory and cwd and os.path.normpath(directory) != os.path.normpath(cwd):
-            command = f"cd {shlex.quote(directory)} && {command}"
+            command = in_directory(directory, command)
         return command
 
     def name_fresh(self, event, handle, name):
@@ -1020,7 +1020,7 @@ class OpenCode2Adapter(TerminalProcesses):
         from ..model import load_settings
         command = load_settings(self.store)["opencode2_command"]  # as the user types it, never run
         resume = f"{command} --session {shlex.quote(session)}"
-        resume = f"cd {shlex.quote(cwd)} && {resume}" if cwd else resume
+        resume = in_directory(cwd, resume) if cwd else resume
         info = self.ask(self.service_for(session).session, session)
         title = info.get("title") if isinstance(info, dict) else None
         row["name"] = None if no_title(title) else title

@@ -24,6 +24,7 @@ from kaiusap.model import PERSONAS, MailView, handles, retirement_name
 from kaiusap.notice import notice, notice_id, paste_line
 from kaiusap.store import now
 from fake_program import fake_program  # noqa: E402
+from typed_lines import as_typed  # noqa: E402
 
 T1 = "019a1b2c-1111-7000-8000-000000000001"
 T2 = "019a1b2c-2222-7000-8000-000000000002"
@@ -227,7 +228,7 @@ def test_classifier(args, terminal):
 def test_resume_command_quotes_the_thread_id():
     row = {}
     CodexAdapter.resume_line(row, "/a dir", "odd id", None)
-    assert row["command"] == "cd '/a dir' && codex resume 'odd id'"
+    assert row["command"] == as_typed("cd '/a dir' && codex resume 'odd id'")
 
 
 # ----- identity --------------------------------------------------------------
@@ -634,7 +635,7 @@ def test_sessions_lists_a_loaded_thread_without_pane(store, providers, runner, a
     beta = [line for line in lines if line.startswith("beta  ")]
     assert beta == [f"beta  Codex  /elsewhere  running, not in tmux  codex:{T2}"]
     at = lines.index(beta[0])
-    assert lines[at + 1:at + 3] == [f"cd /elsewhere && codex resume {T2}",
+    assert lines[at + 1:at + 3] == [as_typed(f"cd /elsewhere && codex resume {T2}"),
                                     "Still open elsewhere: this attaches a second terminal to the same session, in the same process."]
 
 
@@ -804,14 +805,14 @@ def test_sessions_rows_and_commands(store, providers, runner, adapter, daemon, c
     assert rows["gamma"]["where"] == "tmux" and rows["gamma"]["trusted"] is False and rows["gamma"]["command"] == "tmux -L default attach -t '=untrusted'"
     # Loaded, no pane shows it: running, not in tmux, with the resume and its warning (2026-11-10 18:09 EST).
     assert rows[None]["session_id"] == T2 and rows[None]["where"] == "not_in_tmux" and rows[None]["cwd"] == "/elsewhere"
-    assert rows[None]["command"] == f"cd /elsewhere && codex resume {T2}" and rows[None]["tmux_panes"] == []
+    assert rows[None]["command"] == as_typed(f"cd /elsewhere && codex resume {T2}") and rows[None]["tmux_panes"] == []
     assert rows[None]["note"] == ("Still open elsewhere: this attaches a second terminal to the same session, "
                                   "in the same process.")
-    assert rows["delta"]["where"] == "not_running" and rows["delta"]["command"] == "cd /work/four && codex resume 019a1b2c-4444-7000-8000-000000000004"
+    assert rows["delta"]["where"] == "not_running" and rows["delta"]["command"] == as_typed("cd /work/four && codex resume 019a1b2c-4444-7000-8000-000000000004")
     runner.all = ["codex --no-daemon"]
     adapter.reset()
     rows = {r["handle"]: r for r in a.run("sessions", {})["sessions"]}
-    assert rows["delta"]["where"] == "unknown" and rows["delta"]["command"] == "cd /work/four && codex resume 019a1b2c-4444-7000-8000-000000000004"
+    assert rows["delta"]["where"] == "unknown" and rows["delta"]["command"] == as_typed("cd /work/four && codex resume 019a1b2c-4444-7000-8000-000000000004")
     assert rows["delta"]["note"] == "kaiusap can't tell whether this session is open somewhere: this could open the same session in a second process."
     runner.all = ["codex exec 'x'", "codex app-server --listen unix:///x"]
     adapter.reset()
@@ -997,7 +998,7 @@ def test_fresh_start_no_move_cases(store, providers, runner, adapter, daemon, co
     start(store, T2, "startup", cwd="/work/two")
     # Another directory: the handle stays all the same, and the new thread is told how to go back, with a `cd`.
     other = follow(store, providers, event("startup", T2, "/work/two"))
-    assert not other["moved"] and other["texts"] == [fresh_text("alpha", T1, f"cd /work/one && codex resume {T1}")]
+    assert not other["moved"] and other["texts"] == [fresh_text("alpha", T1, as_typed(f"cd /work/one && codex resume {T1}"))]
     adapter.reset()
     core(store, providers, T2, "/work/one").run("iam", {"handle": "beta"})
     guarded = follow(store, providers, event("clear", T2, "/work/one"))
@@ -2401,7 +2402,7 @@ def test_checklist_a_holder_in_another_directory_stays_and_is_told(world):
     world.iam(T5, "beta", "/work/two")
     world.daemon.loaded.remove(T5)
     replaced_in(world, T1, "/work/one")
-    assert world.start(T2, "clear", "/work/two") == fresh_text("alpha", T1, f"cd /work/one && codex resume {T1}")
+    assert world.start(T2, "clear", "/work/two") == fresh_text("alpha", T1, as_typed(f"cd /work/one && codex resume {T1}"))
     assert world.holder("alpha") == f"codex:{T1}" and world.holder("beta") == f"codex:{T5}"
 
 
