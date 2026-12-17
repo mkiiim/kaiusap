@@ -234,6 +234,8 @@ def render(verb, result):
             lines.append(f"{s['handle'] or '(no handle)'}  {display_name(s['provider'])}  {column(s['cwd'])}  {where}  {s['session_key']}")
             if s["command"]:
                 lines.append(s["command"])
+            else:  # a session open somewhere: the line to each of its surfaces that has one
+                lines.extend(surface["command"] for surface in s.get("surfaces") or [] if surface["command"])
             if s.get("note"):
                 lines.append(s["note"])
         return "\n".join(lines)

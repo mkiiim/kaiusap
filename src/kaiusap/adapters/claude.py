@@ -11,7 +11,7 @@ import os
 import re
 import time
 
-from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, Identity, context_use, in_directory, tail_records, text_or_none, tmux
+from . import SPAWNED_AGENT_TEXT, UNIDENTIFIED_CLOSE, UUID, Identity, context_use, in_directory, tail_records, text_or_none, tmux
 from .shell import bash_verbs
 from .daemon import linux_start_time, time_locale_env, windows_args, windows_facts
 from .terminal import TerminalProcesses
@@ -28,6 +28,10 @@ SOURCES = {"startup", "resume", "clear", "compact", "fork"}
 DESKTOP_APP_ID = "com.anthropic.claudefordesktop"
 DESKTOP_NOTE = "Open in the Claude desktop app"
 DESKTOP_SESSION = re.compile(r"^local_[A-Za-z0-9-]{1,64}$")
+# On Windows: the folders the app's own programs run from, its package folder and its data folder (where it keeps
+# the Claude Code it starts), in lowercase with backslashes; and its link to a session, by Claude Code's session id.
+DESKTOP_FOLDERS = ("\\windowsapps\\claude_", "\\appdata\\local\\claude-data\\")
+DESKTOP_RESUME = "claude://resume?session={}"
 ACTING = {"send", "reply", "iam", "release", "moot", "unpause"}
 # The screen's refusal when it can't decide in time; claude.rs prints the same deny.
 SCREEN_TIMEOUT_TEXT = ("kaiusap couldn't check this call in time, so it is refused. You may retry it: a spawned agent "
@@ -82,14 +86,16 @@ def teammate(args):
     return False
 
 
-# `sessions`' warning for a resume of a session still running in a terminal (added 2026-11-10 18:09 EST).
-SECOND_PROCESS_NOTE = ("Still open in another terminal: this opens the same session in a second process, "
-                       "which may not see new turns in the other process.")
-
 def app_bundle(command):
     """The outermost .app bundle a program path sits in, or None."""
     marker = command.find(".app/")
     return command[:marker + 4] if marker > 0 else None
+
+
+def desktop_program(path):
+    """Whether a Windows program path is one of the Claude desktop app's own."""
+    path = path.lower().replace("/", "\\")
+    return any(folder in path for folder in DESKTOP_FOLDERS)
 
 
 def bundle_id(path):
@@ -269,6 +275,7 @@ class ClaudeAdapter(TerminalProcesses):
         self._processes = {}
         self._panes = None
         self._parents = None
+        self._tree = None
         self._deadline = None
 
     def finish(self, catch_up=True):
@@ -709,7 +716,6 @@ class ClaudeAdapter(TerminalProcesses):
 
     def where(self, session_key):
         from ..model import last_directory
-        import shlex
         sid = session_key.split(":", 1)[1]
         status = self.status(session_key)
         entry, record = status["entry"] or {}, status["record"] or {}
@@ -718,87 +724,182 @@ class ClaudeAdapter(TerminalProcesses):
         # selects the one receiving mail, not which terminals sessions shows.
         listing = self.listing()
         entries = [] if listing is False else [r for r in listing if r.get("sessionId") == sid and type(r.get("pid")) is int]
-        for candidate in entries:
-            if candidate.get("kind") == "background":
-                continue
+        # Every live process running the session, each once: the listing's, else the one found without it.
+        live = {r["pid"]: r for r in entries or ([status["entry"]] if status["entry"] else [])}
+        surfaces = None if listing is False else []
+        for candidate in live.values():
             process = self.process(candidate["pid"])
             latest = self.latest_process(candidate["pid"], process[0]) if process else None
-            if latest and latest["session_key"] == session_key:
-                pane = self.record_pane(latest)
-                if pane and pane not in panes:
-                    panes.append(pane)
-        panes = [{k: v for k, v in p.items() if k != "pane_pid"} for p in panes]
+            surface = self.surface(sid, candidate, process, latest)
+            surfaces.append(surface)
+            pane = surface["tmux_pane"]
+            if pane and latest["session_key"] == session_key and pane not in panes:
+                panes.append(pane)
+
+        def shown(pane):
+            return {k: v for k, v in pane.items() if k != "pane_pid"} if pane else None
+        panes = [shown(p) for p in panes]
+        for surface in surfaces or []:
+            surface["tmux_pane"] = shown(surface["tmux_pane"])
         if not entry:
             entry = next(iter(entries), {})
         where = "unknown" if status["reason_code"] == "listing_failed" else (
             "background" if entry.get("kind") == "background" else "tmux" if panes else "not_in_tmux" if entry else "not_running")
         cwd = entry.get("cwd") or record.get("cwd") or last_directory(self.store, session_key)
         hosts = [] if where in {"unknown", "background"} else self.hosts(sid, record if entry else None, entry.get("pid"))
-        if hosts:
-            # A terminal resume would take the session out of the app that hosts it.
-            return {"cwd": cwd, "name": entry.get("name"), "where": "hosted" if entry else "not_running",
-                    "tmux_panes": panes, "hosts": hosts, "command": None, "trusted": None,
-                    "detached": status["detached"], "note": DESKTOP_NOTE}
+        # A second process on a session splits its conversation, so no line that starts one is offered while any
+        # process runs it: each surface carries its own attach line. With none, the resume line, for a session the
+        # app hosted too. With the listing failed nothing is known of where it runs, so there is no line.
+        command = self.resume_line(session_key, cwd) if surfaces == [] else None
+        # A session nothing runs, started in the Claude desktop app at least once, can be opened there again.
+        app = self.started_in_app(sid, newest=False) if surfaces == [] else None
+        return {"cwd": cwd, "name": entry.get("name"), "where": "hosted" if hosts and entry else where,
+                "tmux_panes": panes, "hosts": hosts, "surfaces": surfaces,
+                "open_in_app": self.host(sid, app, None, resume=True) if app else None,
+                "command": command, "trusted": None, "detached": status["detached"],
+                "note": DESKTOP_NOTE if hosts else None}
+
+    def resume_line(self, session_key, cwd, windows=None):
+        """The line that resumes a session nothing runs, from `cwd` when known. On macOS and Linux with tmux on
+        the PATH it starts the session in a tmux session of its own, named by the session's handle, else `claude-`
+        and the first 8 characters of its id, so it can be found and attached again; otherwise
+        `cd <cwd> && claude --resume <id>`, PowerShell's form on Windows. `windows`: native Windows or not, by
+        default this machine."""
+        from ..model import handles, held
+        import shlex
+        windows = system.WINDOWS if windows is None else windows
+        sid = session_key.split(":", 1)[1]
         resume = "claude --resume " + shlex.quote(sid)
-        command = tmux.attach_command(tmux.attach_pane(panes)["tmux_session"]) if panes else (
-            (in_directory(cwd, resume) if cwd else resume) if where in {"not_running", "not_in_tmux"} else
-            "claude attach " + shlex.quote(entry["id"]) if where == "background" and entry.get("id") else None)
-        return {"cwd": cwd,
-                "name": entry.get("name"), "where": where, "tmux_panes": panes, "hosts": [], "command": command,
-                "trusted": None, "detached": status["detached"],
-                "note": SECOND_PROCESS_NOTE if where == "not_in_tmux" else None}
+        if not windows and system.which("tmux", self.environ.get("PATH", ""), windows=False):
+            name = held(handles(self.store), session_key) or "claude-" + sid[:8]
+            return tmux.new_session_command(name, cwd, resume)
+        return in_directory(cwd, resume, windows) if cwd else resume
+
+    @staticmethod
+    def background_attach(entry):
+        """The line that attaches to a background session, from its listing row, or None when the row has no job."""
+        import shlex
+        return "claude attach " + shlex.quote(entry["id"]) if entry.get("id") else None
 
     def hosts(self, sid, record, pid):
         """The apps hosting a session: one entry when its newest start record says the Claude desktop app started
         it, else none. `record` is the live process's start record, or None for a session not running, whose
         newest start record counts; `pid` the live session's process, from which the app's own is found."""
-        import sys
         if record is None:
-            record = self.store.latest("sessions/starts.jsonl", lambda r:
-                r.get("provider") == "claude" and r.get("source") in SOURCES and r.get("session_id") == sid)
+            record = self.started_in_app(sid, newest=True)
         if not record or record.get("entrypoint") != "claude-desktop":
             return []
+        return [self.host(sid, record, pid)]
+
+    def started_in_app(self, sid, newest):
+        """The newest start record of a session that says the Claude desktop app started it, or None. With
+        `newest`, only the session's newest start record counts."""
+        record = self.store.latest("sessions/starts.jsonl", lambda r:
+            r.get("provider") == "claude" and r.get("source") in SOURCES and r.get("session_id") == sid
+            and (newest or r.get("entrypoint") == "claude-desktop"))
+        return record if record and record.get("entrypoint") == "claude-desktop" else None
+
+    def host(self, sid, record, pid, resume=False):
+        """The Claude desktop app's entry for a session it hosts: `record` is the start record that says so (empty
+        when none does), `pid` the session's process the app runs, or None for a session not running. Its link
+        opens the session in the app: on macOS the app's own, by the app's id for the session; on Windows, and
+        with `resume` wherever the app's own is missing, the one that resumes it by Claude Code's session id."""
+        import sys
         app = self.app_process(pid) if pid else None
         app_pid, path = app if app else (None, None)
-        app_id = (bundle_id(path) if path else None) or (DESKTOP_APP_ID if sys.platform == "darwin" else None)
         host_id = record.get("host_session_id")
-        link = (f"claude://code/continue?session={host_id}&source=desktop_action"
-                if app_id and isinstance(host_id, str) and DESKTOP_SESSION.match(host_id) else None)
-        return [{"kind": "app", "app": "claude-desktop", "name": "Claude", "version": record.get("host_version"),
-                 "app_id": app_id, "path": path, "pid": app_pid, "session_id": host_id, "link": link,
-                 "link_opens": "session" if link else None, "window": None, "archived": None}]
+        windows = windows_facts(self.run)
+        if windows:  # the Windows app has no bundle id
+            app_id, link = None, None
+        else:
+            app_id = (bundle_id(path) if path else None) or (DESKTOP_APP_ID if sys.platform == "darwin" else None)
+            link = (f"claude://code/continue?session={host_id}&source=desktop_action"
+                    if app_id and isinstance(host_id, str) and DESKTOP_SESSION.match(host_id) else None)
+        if not link and (windows or resume) and re.fullmatch(UUID, sid):
+            link = DESKTOP_RESUME.format(sid)
+        return {"kind": "app", "app": "claude-desktop", "name": "Claude", "version": record.get("host_version"),
+                "app_id": app_id, "path": path, "pid": app_pid, "session_id": host_id, "link": link,
+                "link_opens": "session" if link else None, "window": None, "archived": None}
+
+    def surface(self, sid, entry, process, record):
+        """`sessions`' entry for one live process running a session: `entry` its listing row, `process` its start
+        time and command line, `record` its own start record. It is the app's when that record says the Claude
+        desktop app started it, or, with no record that says where, when the process runs under the app (on
+        macOS a terminal app's bundle is found above a terminal session's process, and isn't the Claude app).
+        Only a terminal's process has a tty and a tmux pane, and only the app's a host. Its command goes to the
+        process without starting another: the attach line of a tmux pane's tmux session or of a background job."""
+        pid = entry["pid"]
+        if entry.get("kind") == "background":
+            kind = "background"
+        elif (record or {}).get("entrypoint"):
+            kind = "app" if record["entrypoint"] == "claude-desktop" else "terminal"
+        else:
+            app = self.app_process(pid)
+            desktop = app and (windows_facts(self.run) or bundle_id(app[1]) == DESKTOP_APP_ID)
+            kind = "app" if desktop else "terminal"
+        terminal = kind == "terminal"
+        pane = self.record_pane(record) if terminal else None
+        command = (tmux.attach_command(pane["tmux_session"]) if pane else
+                   self.background_attach(entry) if kind == "background" else None)
+        return {"kind": kind, "pid": pid, "process_started_at": process[0] if process else None,
+                "tty": (self.process_tree() or {}).get(pid, (None, None))[1] if terminal else None,
+                "tmux_pane": pane, "host": self.host(sid, record or {}, pid) if kind == "app" else None,
+                "command": command}
+
+    def process_tree(self):
+        """Every process's parent, controlling terminal and program: {pid: (parent, tty, program)}, or None when
+        it can't be read; read once per call. On macOS and Linux from one `ps` call, the terminal as a device path
+        (None for a process with none, which `ps` shows as `?` or `??`); on Windows from one process snapshot,
+        with no terminal and no program (a program's path is read for one process at a time there)."""
+        import subprocess
+        if self._tree is None:
+            self._tree = False
+            if windows_facts(self.run):
+                table = system.processes()
+                if table:
+                    self._tree = {p: (parent, None, None) for p, (parent, _) in table.items()}
+                return self._tree or None
+            try:
+                code, out = self.run(["ps", "-A", "-o", "pid=,ppid=,tty=,comm="], self.limit(2), None)
+            except (OSError, subprocess.TimeoutExpired, TimeoutError):
+                return None
+            if code:
+                return None
+            self._tree = {}
+            for line in out.splitlines():
+                parts = line.strip().split(None, 3)
+                if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
+                    tty = None if set(parts[2]) <= {"?", "-"} else "/dev/" + parts[2]
+                    self._tree[int(parts[0])] = (int(parts[1]), tty, parts[3])
+        return self._tree or None
 
     def app_process(self, pid):
         """The app a session's process runs under: (its pid, its bundle's path), or None. Walks up from the
-        session's parent to the first process inside an app bundle, then on up through that bundle's own
-        processes (a helper's parent is the app), from one `ps` call. The session's own process is skipped:
-        Claude's binary sits in a bundle of its own."""
-        import subprocess
-        if windows_facts(self.run):
-            return None  # an app bundle is macOS's; the Claude app on Windows isn't recognised yet
-        try:
-            code, out = self.run(["ps", "-A", "-o", "pid=,ppid=,comm="], self.limit(2), None)
-        except (OSError, subprocess.TimeoutExpired):
+        session's parent to the first process of an app, then on up through that app's own processes (a
+        helper's parent is the app). The session's own process is skipped: Claude's binary sits in a bundle of
+        its own on macOS, and in the app's data folder on Windows. On macOS an app is its bundle, from the
+        process tree's programs; on Windows it is the Claude app's folders, from each program's path, and the
+        path returned is None."""
+        windows = windows_facts(self.run)
+        rows = self.process_tree()
+        if not rows:
             return None
-        if code:
-            return None
-        rows = {}
-        for line in out.splitlines():
-            parts = line.strip().split(None, 2)
-            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-                rows[int(parts[0])] = (int(parts[1]), parts[2])
         found, current = None, rows.get(pid, (None,))[0]
         for _ in range(64):
             if current is None or current <= 1 or current not in rows:
                 break
-            parent, command = rows[current]
-            bundle = app_bundle(command)
+            parent, _, command = rows[current]
+            if windows:
+                program = system.program_path(current)
+                bundle = "claude" if program and desktop_program(program) else None
+            else:
+                bundle = app_bundle(command)
             if found and bundle != found[1]:
                 break
             if bundle:
                 found = (current, bundle)
             current = parent
-        return found
+        return (found[0], None) if found and windows else found
 
     def list(self):
         from ..model import handles

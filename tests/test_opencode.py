@@ -456,6 +456,7 @@ def test_sessions_shows_a_live_session_outside_tmux_with_the_copy_warning(machin
     [row] = [r for r in result["sessions"] if r["session_key"] == f"opencode:{ROOT}"]
     assert (row["where"], row["name"], row["command"]) == ("not_in_tmux", "alpha", f"cd /work && opencode -s {ROOT}")
     assert row["note"] == "Still open in another OpenCode process: this opens it in a second one."
+    assert row["surfaces"] is None and row["open_in_app"] is None  # OpenCode lists neither
 
 
 def test_sessions_says_unknown_when_the_process_runs_without_its_socket(machine):

@@ -46,7 +46,8 @@ class Runner:
         self.rows = [] if listing is None else listing
         self.processes = {10: (STAMP, '/fixture/claude'), 20: (STAMP, '/fixture/claude --agent-id=t')}
         self.parents = {100: 10, 10: 1, 1: 0}
-        self.commands = {}  # pid -> program path, for `ps -A -o pid=,ppid=,comm=`
+        self.commands = {}  # pid -> program path, for `ps -A -o pid=,ppid=,tty=,comm=`
+        self.ttys = {}  # pid -> controlling terminal as `ps` names it; `??` for none
         self.panes = ''
         self.display = '7 42 work'
         self.calls = []
@@ -62,8 +63,9 @@ class Runner:
             if self.error:
                 raise self.error
             return (0, json.dumps(self.rows))
-        if args[:2] == ['ps', '-A'] and 'comm=' in args[3]:  # the host app's process tree, with program paths
-            return 0, ''.join(f'{pid} {ppid} {self.commands.get(pid, "/bin/sh")}\n' for pid, ppid in self.parents.items())
+        if args[:2] == ['ps', '-A'] and 'comm=' in args[3]:  # the process tree, with terminals and program paths
+            return 0, ''.join(f'{pid} {ppid} {self.ttys.get(pid, "??")} {self.commands.get(pid, "/bin/sh")}\n'
+                              for pid, ppid in self.parents.items())
         if args[:2] == ['ps', '-A']:  # the pane check's process tree
             return 0, ''.join(f'{pid} {ppid}\n' for pid, ppid in self.parents.items())
         if args[0] == 'ps':
@@ -514,16 +516,41 @@ def test_a_desktop_app_session_is_hosted_with_the_app_found_above_its_helper(rig
 
 
 @pytest.mark.parametrize('platform,app_id', [('darwin', 'com.anthropic.claudefordesktop'), ('linux', None)])
-def test_an_ended_desktop_session_keeps_its_host_and_has_no_terminal_command(rig, store, monkeypatch, platform, app_id):
-    """With the process gone the app's id is the known one on macOS and the link needs it; elsewhere there's none."""
+def test_an_ended_desktop_session_keeps_its_host_and_is_offered_the_resume_line_too(rig, store, monkeypatch, platform, app_id):
+    """With the process gone the app's id is the known one on macOS and the link needs it; elsewhere there's none.
+    Nothing runs the session, so the resume line is offered as well as the app."""
     import sys
     adapter, run, _ = rig
     monkeypatch.setattr(sys, 'platform', platform)
     start(store, **DESKTOP)
     row = adapter.where('claude:old')
     host = row['hosts'][0]
-    assert (row['where'], row['command'], host['pid'], host['path'], host['app_id']) == ('not_running', None, None, None, app_id)
+    assert (row['where'], row['command'], host['pid'], host['path'], host['app_id']) == (
+        'not_running', as_typed('cd /fixture && claude --resume old'), None, None, app_id)
     assert (host['link'] is None) == (app_id is None) and host['link_opens'] == ('session' if app_id else None)
+    assert row['note'] == 'Open in the Claude desktop app' and row['open_in_app']['pid'] is None
+
+
+def test_the_notices_give_an_ended_desktop_session_the_resume_line_sessions_gives(rig, store):
+    """iam's notice and the start hook's suggestion offer the same line as the session's `sessions` row."""
+    from conftest import send
+    from kaiusap.following import suggest
+    adapter, run, _ = rig
+    start(store, **DESKTOP)
+    bind(store, adapter)  # alpha, in the app's session, which has since ended
+    start(store, sid='snd', pid=20)
+    bind(store, adapter, 'snd', 'beta', pid=20)
+    send(Core(store, Identity('claude', 'snd', 'claude:snd', '/fixture', 'root', pid=20, process_started_at=START), adapter),
+         to='alpha')
+    providers = Providers({'claude': adapter}, store)
+    line = as_typed('cd /fixture && claude --resume old')
+    assert adapter.where('claude:old')['command'] == line
+    told = suggest(store, providers, {'kind': 'startup', 'session_key': 'claude:new', 'tmux_session': 'alpha'}, {})
+    assert f'quit and resume it ({line});' in told
+    taken = Core(store, Identity('claude', 'new', 'claude:new', '/fixture', 'root', pid=30, process_started_at=START),
+                 providers).run('iam', {'handle': 'alpha'})
+    assert taken['notice'] == ("That session isn't running; its earlier messages stay with it. To carry on as that "
+                               f"assistant instead, resume it: {line}.")
 
 
 def test_a_desktop_session_resumed_in_a_terminal_has_no_host(rig, store):
@@ -533,6 +560,7 @@ def test_a_desktop_session_resumed_in_a_terminal_has_no_host(rig, store):
     start(store, source='resume', at='2026-11-01T00:00:05Z', entrypoint='cli')
     row = adapter.where('claude:old')
     assert row['hosts'] == [] and row['where'] == 'not_running' and row['command'] == as_typed('cd /fixture && claude --resume old')
+    assert row['open_in_app'] is not None  # started in the app once, so it can be opened there again
 
 
 def test_a_host_id_of_another_form_gives_no_link(rig, store, monkeypatch):
@@ -552,6 +580,207 @@ def test_a_terminal_session_has_no_hosts(rig, store):
     assert row['hosts'] == [] and row['where'] == 'not_in_tmux'
 
 
+# A Windows machine's processes, as the snapshot and each program's path give them: the app, its helper, a desktop
+# session's Claude Code under the app's data folder, and a terminal session's under PowerShell.
+WINDOWS_SID = '0f0e0d0c-0b0a-4908-8706-050403020100'
+WINDOWS_TABLE = {10: (30, 'claude.exe'), 30: (40, 'Claude.exe'), 40: (5, 'Claude.exe'), 5: (1, 'explorer.exe'),
+                 50: (60, 'claude.exe'), 60: (5, 'powershell.exe')}
+WINDOWS_PATHS = {
+    10: r'C:\Users\someone\AppData\Local\Claude-Data\claude_x\claude-code\2.1.0\abc\claude.exe',
+    30: r'C:\Program Files\WindowsApps\Claude_1.0.0.0_x64__fakepublisher\app\Claude.exe',
+    40: r'C:\PROGRAM FILES\WINDOWSAPPS\CLAUDE_1.0.0.0_X64__FAKEPUBLISHER\APP\CLAUDE.EXE',
+    5: r'C:\Windows\explorer.exe',
+    50: r'C:\Users\someone\.local\bin\claude.exe',
+    60: r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'}
+
+
+@pytest.fixture
+def on_windows(monkeypatch):
+    """Windows' process facts, faked: the adapter takes them from the snapshot and program paths above."""
+    import kaiusap.adapters.claude as claude
+    monkeypatch.setattr(claude, 'windows_facts', lambda run: True)
+    monkeypatch.setattr(system, 'processes', lambda: dict(WINDOWS_TABLE))
+    monkeypatch.setattr(system, 'program_path', WINDOWS_PATHS.get)
+
+
+def test_a_desktop_app_session_on_windows_has_the_app_process_and_its_resume_link(rig, store, on_windows):
+    """The app is the topmost process of its own above the session: past its helper, whatever the path's case."""
+    adapter, _, _ = rig
+    record = start(store, sid=WINDOWS_SID, **DESKTOP)
+    assert adapter.app_process(10) == (40, None)
+    assert adapter.hosts(WINDOWS_SID, record, 10) == [{
+        'kind': 'app', 'app': 'claude-desktop', 'name': 'Claude', 'version': '5.11492.5', 'app_id': None,
+        'path': None, 'pid': 40, 'session_id': 'local_17f664df-5bd6-46fb-be10-14215af55d36',
+        'link': 'claude://resume?session=' + WINDOWS_SID, 'link_opens': 'session', 'window': None, 'archived': None}]
+    ended = adapter.hosts(WINDOWS_SID, record, None)[0]
+    assert (ended['pid'], ended['link']) == (None, 'claude://resume?session=' + WINDOWS_SID)
+
+
+def test_a_terminal_session_on_windows_runs_under_no_app(rig, on_windows):
+    adapter, _, _ = rig
+    assert adapter.app_process(50) is None
+
+
+@pytest.mark.parametrize('sid', ['old', WINDOWS_SID.upper(), WINDOWS_SID + '&x=1'])
+def test_a_desktop_session_on_windows_whose_id_is_not_a_uuid_has_no_link(rig, store, on_windows, sid):
+    adapter, _, _ = rig
+    record = start(store, sid=sid, **DESKTOP)
+    host = adapter.hosts(sid, record, 10)[0]
+    assert (host['pid'], host['link'], host['link_opens']) == (40, None, None)
+
+
+
+# ----- sessions: the places a session is open, one surface per live process ----------------------
+
+APP = {10: '/Users/u/Library/Application Support/Claude/claude-code/2.1.325/x/claude.app/Contents/MacOS/claude',
+       30: '/Applications/Claude.app/Contents/Helpers/disclaimer', 40: '/Applications/Claude.app/Contents/MacOS/Claude',
+       20: '/usr/local/bin/claude', 6: '/bin/zsh', 7: '/Applications/Terminal.app/Contents/MacOS/Terminal'}
+
+
+@pytest.fixture
+def desktop(monkeypatch, rig):
+    """A macOS process tree: the desktop app's session 10 under its helper and the app, and a terminal's session 20
+    under a shell under Terminal.app; only the Claude app's bundle has the desktop app's id."""
+    import kaiusap.adapters.claude as claude
+    _, run, _ = rig
+    monkeypatch.setattr(claude, 'bundle_id', lambda path: {'/Applications/Claude.app': 'com.anthropic.claudefordesktop',
+                                                          '/Applications/Terminal.app': 'com.apple.Terminal'}.get(path))
+    run.parents = {10: 30, 30: 40, 40: 1, 20: 6, 6: 7, 7: 1, 1: 0}
+    run.commands = dict(APP)
+    run.processes[20] = (STAMP, '/usr/local/bin/claude --resume old')
+
+
+@pytest.mark.parametrize('shown,tty', [('ttys003', '/dev/ttys003'), ('pts/3', '/dev/pts/3'), ('??', None), ('?', None)])
+def test_a_terminal_session_has_one_terminal_surface_with_its_tty(rig, store, shown, tty):
+    adapter, run, _ = rig
+    run.rows = [{'pid': 10, 'sessionId': 'old', 'cwd': '/live'}]
+    run.ttys = {10: shown}
+    start(store, entrypoint='cli')
+    row = adapter.where('claude:old')
+    assert row['surfaces'] == [{'kind': 'terminal', 'pid': 10, 'process_started_at': START, 'tty': tty,
+                                'tmux_pane': None, 'host': None, 'command': None}]
+    assert row['where'] == 'not_in_tmux'
+    # A resume would start a second process on the session: the row offers none, and no app either.
+    assert (row['command'], row['note'], row['open_in_app']) == (None, None, None)
+
+
+def test_a_session_in_a_tmux_pane_has_the_pane_on_its_surface(rig, store):
+    adapter, run, _ = rig
+    run.rows = [{'pid': 10, 'sessionId': 'old'}]
+    run.parents.update({10: 5, 5: 1})
+    run.ttys = {10: 'ttys004'}
+    run.panes = '%1\twork\t1\t7\t42\t5'
+    start(store, tmux_pane='7@42:%1', entrypoint='cli')
+    row = adapter.where('claude:old')
+    pane = {'pane': '7@42:%1', 'tmux_session': 'work', 'attached': True, 'trusted': None}
+    assert row['tmux_panes'] == [pane]
+    assert row['surfaces'] == [{'kind': 'terminal', 'pid': 10, 'process_started_at': START, 'tty': '/dev/ttys004',
+                                'tmux_pane': pane, 'host': None, 'command': "tmux -L default attach -t '=work'"}]
+    assert (row['command'], row['open_in_app']) == (None, None)  # the attach line is the surface's
+
+
+def test_a_desktop_app_session_has_an_app_surface_with_its_host(rig, store, desktop):
+    adapter, run, _ = rig
+    run.rows = [{'pid': 10, 'sessionId': 'old', 'cwd': '/live'}]
+    start(store, **DESKTOP)
+    row = adapter.where('claude:old')
+    assert row['where'] == 'hosted'
+    host = {'kind': 'app', 'app': 'claude-desktop', 'name': 'Claude', 'version': '5.11492.5',
+            'app_id': 'com.anthropic.claudefordesktop', 'path': '/Applications/Claude.app', 'pid': 40,
+            'session_id': 'local_17f664df-5bd6-46fb-be10-14215af55d36',
+            'link': 'claude://code/continue?session=local_17f664df-5bd6-46fb-be10-14215af55d36&source=desktop_action',
+            'link_opens': 'session', 'window': None, 'archived': None}
+    assert row['surfaces'] == [{'kind': 'app', 'pid': 10, 'process_started_at': START, 'tty': None, 'tmux_pane': None,
+                                'host': host, 'command': None}]
+
+
+@pytest.mark.parametrize('recorded', [True, False])
+def test_a_session_open_in_the_app_and_a_terminal_lists_both(rig, store, desktop, recorded):
+    """Each process is the app's or a terminal's by its own start record, not the session's newest one (the
+    terminal's resume here); a record that doesn't say where leaves it to the app found above the process."""
+    adapter, run, _ = rig
+    run.rows = [{'pid': 10, 'sessionId': 'old'}, {'pid': 20, 'sessionId': 'old'}]
+    run.ttys = {20: 'ttys003'}
+    start(store, **(DESKTOP if recorded else {}))
+    start(store, pid=20, source='resume', at='2026-11-01T00:00:05Z', **({'entrypoint': 'cli'} if recorded else {}))
+    row = adapter.where('claude:old')
+    assert (row['command'], row['open_in_app']) == (None, None)
+    app, terminal = sorted(row['surfaces'], key=lambda s: s['pid'])
+    assert (app['kind'], app['pid'], app['process_started_at'], app['tty'], app['tmux_pane']) == ('app', 10, START, None, None)
+    assert (app['host']['pid'], app['host']['path'], app['host']['version']) == (
+        40, '/Applications/Claude.app', '5.11492.5' if recorded else None)
+    assert terminal == {'kind': 'terminal', 'pid': 20, 'process_started_at': START, 'tty': '/dev/ttys003',
+                        'tmux_pane': None, 'host': None, 'command': None}
+    assert app['command'] is None
+
+
+@pytest.mark.parametrize('job', ['job12345', None])
+def test_a_background_session_has_a_background_surface_with_its_attach_line(rig, store, job):
+    adapter, run, _ = rig
+    run.rows = [{'pid': 10, 'sessionId': 'old', 'kind': 'background', **({'id': job} if job else {})}]
+    run.ttys = {10: 'ttys003'}
+    start(store)
+    row = adapter.where('claude:old')
+    assert row['where'] == 'background'
+    assert row['surfaces'] == [{'kind': 'background', 'pid': 10, 'process_started_at': START, 'tty': None,
+                                'tmux_pane': None, 'host': None, 'command': 'claude attach job12345' if job else None}]
+
+
+def test_a_session_not_running_has_no_surfaces_and_a_failed_listing_unknown_ones(rig, store):
+    adapter, run, _ = rig
+    start(store)
+    row = adapter.where('claude:old')
+    assert (row['surfaces'], row['command'], row['open_in_app']) == ([], as_typed('cd /fixture && claude --resume old'), None)
+    run.rows = {}  # not a JSON array: the listing failed
+    adapter.reset()
+    row = adapter.where('claude:old')
+    assert (row['where'], row['surfaces'], row['open_in_app'], row['command']) == ('unknown', None, None, None)
+
+
+@pytest.mark.parametrize('sid,host_id,link', [
+    ('old', DESKTOP['host_session_id'], f"claude://code/continue?session={DESKTOP['host_session_id']}&source=desktop_action"),
+    (WINDOWS_SID, None, 'claude://resume?session=' + WINDOWS_SID),
+    ('old', None, None)])
+def test_a_session_nothing_runs_that_the_app_started_once_can_be_opened_there(rig, store, monkeypatch, sid, host_id, link):
+    """Any of its start records counts, not only the newest: here a later terminal resume. The app's own link
+    when its id for the session gives one, else the link that resumes it by a session id that is a UUID."""
+    import sys
+    adapter, _, _ = rig
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    start(store, sid=sid, **{**DESKTOP, 'host_session_id': host_id})
+    start(store, sid=sid, source='resume', at='2026-11-01T00:00:05Z', entrypoint='cli')
+    row = adapter.where('claude:' + sid)
+    assert row['open_in_app'] == {
+        'kind': 'app', 'app': 'claude-desktop', 'name': 'Claude', 'version': '5.11492.5',
+        'app_id': 'com.anthropic.claudefordesktop', 'path': None, 'pid': None, 'session_id': host_id,
+        'link': link, 'link_opens': 'session' if link else None, 'window': None, 'archived': None}
+    assert row['command'] == as_typed(f'cd /fixture && claude --resume {sid}') and row['hosts'] == []
+
+
+def test_a_session_never_started_in_the_app_is_not_offered_there(rig, store):
+    adapter, _, _ = rig
+    start(store, entrypoint='cli')
+    start(store, source='resume', at='2026-11-01T00:00:05Z')
+    assert adapter.where('claude:old')['open_in_app'] is None
+
+
+def test_sessions_text_gives_each_open_surface_its_line(rig, store, desktop):
+    """A row with no command of its own prints its surfaces' lines: a tmux pane's and a background job's."""
+    from kaiusap.cli import render
+    adapter, run, _ = rig
+    run.rows = [{'pid': 10, 'sessionId': 'old'}, {'pid': 20, 'sessionId': 'old'},
+                {'pid': 50, 'sessionId': 'old', 'kind': 'background', 'id': 'job12345'}]
+    run.parents.update({20: 5, 5: 1})
+    run.panes = '%1	work	1	7	42	5'
+    start(store, **DESKTOP)
+    start(store, pid=20, source='resume', at='2026-11-01T00:00:05Z', entrypoint='cli', tmux_pane='7@42:%1')
+    start(store, pid=50, source='resume', at='2026-11-01T00:00:06Z', entrypoint='cli')
+    result = Core(store, Identity(), Providers({'claude': adapter}, store)).run('sessions', {})
+    assert result['sessions'][0]['command'] is None
+    lines = render('sessions', result).splitlines()
+    assert lines[1:] == ["tmux -L default attach -t '=work'", 'claude attach job12345']
+
+
 def test_listing_and_who_with_teammates_and_failure(rig, store):
     adapter, run, _ = rig
     run.rows = [{'pid': 10, 'sessionId': 'old', 'cwd': '/live', 'name': 'Provider title'}]
@@ -562,9 +791,7 @@ def test_listing_and_who_with_teammates_and_failure(rig, store):
     assert {r['session_key'] for r in rows} == {'claude:old', 'claude:team'}
     assert rows[0]['cwd'] == '/live' and rows[0]['name'] == 'Provider title'
     assert rows[0]['where'] == 'not_in_tmux'  # no socket still running
-    assert rows[0]['command'] == as_typed('cd /live && claude --resume old')
-    assert rows[0]['note'] == ('Still open in another terminal: this opens the same session in a second process, '
-                               'which may not see new turns in the other process.')
+    assert (rows[0]['command'], rows[0]['note']) == (None, None)  # open in a terminal: no second process is offered
     providers = Providers({'claude': adapter}, store)
     who = Core(store, Identity(), providers).run('who', {})['handles'][0]
     assert who['name'] == 'Provider title' and who['reason_code'] == 'no_socket'
@@ -1100,11 +1327,11 @@ def test_sessions_shows_both_terminals_and_puts_running_first(rig, store):
     assert [r['session_key'] for r in rows] == ['claude:old', 'claude:inactive']
     assert rows[0]['where'] == 'tmux'
     assert [p['tmux_session'] for p in rows[0]['tmux_panes']] == ['first pane', 'second pane']
-    assert rows[0]['command'] == "tmux -L default attach -t '=first pane'"
+    assert rows[0]['command'] is None  # each pane's line is on its surface
     assert rows[1]['command'] == 'claude --resume inactive'
 
 
-def test_sessions_attach_line_prefers_an_attached_pane(rig, store):
+def test_sessions_gives_each_tmux_pane_its_own_attach_line(rig, store):
     adapter, run, _ = rig
     start(store, tmux_pane='7@42:%1')
     start(store, pid=20, tmux_pane='7@42:%2')
@@ -1112,7 +1339,10 @@ def test_sessions_attach_line_prefers_an_attached_pane(rig, store):
     run.parents.update({10: 5, 5: 1, 20: 6, 6: 1})
     run.panes = '%1\tfirst pane\t0\t7\t42\t5\n%2\tsecond pane\t1\t7\t42\t6'
     row = Core(store, Identity(), Providers({'claude': adapter}, store)).run('sessions', {})['sessions'][0]
-    assert row['command'] == "tmux -L default attach -t '=second pane'"
+    assert row['command'] is None
+    # Each surface's own line goes to its own pane's tmux session.
+    assert sorted((s['pid'], s['command']) for s in row['surfaces']) == [
+        (10, "tmux -L default attach -t '=first pane'"), (20, "tmux -L default attach -t '=second pane'")]
 
 
 
@@ -1120,8 +1350,7 @@ def test_sessions_attach_line_prefers_an_attached_pane(rig, store):
 def test_an_inherited_tmux_pane_is_not_where_the_session_runs(rig, store, tmp_path, held):
     """A Claude process opened from a shell in a tmux pane (a new terminal window started there) inherits TMUX_PANE,
     so its start record names that pane. The pane counts only when it holds the process: otherwise the session is
-    not in tmux, with no attach line, the second-process note, and no detached hold on a wake."""
-    from kaiusap.adapters.claude import SECOND_PROCESS_NOTE
+    not in tmux, with no attach line and no detached hold on a wake."""
     adapter, run, _ = rig
     inbox = tmp_path / 'inbox'
     inbox.touch()
@@ -1143,11 +1372,9 @@ def test_an_inherited_tmux_pane_is_not_where_the_session_runs(rig, store, tmp_pa
     if held:
         assert row['where'] == 'tmux' and row['note'] is None
         assert row['tmux_panes'] == [{'pane': '7@42:%1', 'tmux_session': 'work', 'attached': False, 'trusted': None}]
-        assert row['command'] == "tmux -L default attach -t '=work'"
     else:
-        assert row['where'] == 'not_in_tmux' and row['tmux_panes'] == []
-        assert row['command'] == as_typed('cd /fixture && claude --resume old')
-        assert row['note'] == SECOND_PROCESS_NOTE
+        assert row['where'] == 'not_in_tmux' and row['tmux_panes'] == [] and row['note'] is None
+    assert row['command'] is None  # running: each surface carries its own line
     assert row['detached'] is held
     assert not any('pane_pid' in pane for pane in row['tmux_panes'])
 
@@ -1160,6 +1387,75 @@ def test_sessions_resume_line_changes_to_the_directory(rig, store):
     row = Core(store, Identity(), Providers({'claude': adapter}, store)).run('sessions', {})['sessions'][0]
     assert row['where'] == 'not_running'
     assert row['command'] == as_typed("cd '/work/my dir' && claude --resume gone")
+
+
+@pytest.fixture
+def tmux_on_path(monkeypatch):
+    monkeypatch.setattr(system, 'which', lambda name, path, windows=False: '/usr/bin/tmux' if name == 'tmux' else None)
+
+
+@pytest.mark.parametrize('cwd,quoted', [('/fixture', '/fixture'), ('/work/my dir', "'/work/my dir'"),
+                                        ("/work/it's", "'/work/it'\"'\"'s'")])
+@no_tmux
+def test_a_resume_line_starts_a_tmux_session_named_by_the_handle(rig, store, tmux_on_path, cwd, quoted):
+    """With tmux on the PATH the session is resumed in a tmux session of its own, named by its handle and started
+    in its directory, the resume command one word."""
+    adapter, run, _ = rig
+    bind(store, adapter, 'gone', 'beta')
+    start(store, 'gone', cwd=cwd)
+    run.rows = []
+    row = Core(store, Identity(), Providers({'claude': adapter}, store)).run('sessions', {})['sessions'][0]
+    assert row['command'] == f"tmux -L default new-session -A -s beta -c {quoted} 'claude --resume gone'"
+
+
+@no_tmux
+def test_a_resume_line_without_a_handle_names_the_tmux_session_by_the_id(rig, store, tmux_on_path):
+    adapter, run, _ = rig
+    sid = '0123abcd-0000-4000-8000-000000000000'
+    start(store, sid)
+    assert adapter.where('claude:' + sid)['command'] == (
+        f"tmux -L default new-session -A -s claude-0123abcd -c /fixture 'claude --resume {sid}'")
+
+
+@no_tmux
+def test_a_resume_line_with_no_directory_has_no_c(rig, store, tmux_on_path):
+    adapter, run, _ = rig
+    start(store, cwd=None)
+    assert adapter.where('claude:old')['command'] == "tmux -L default new-session -A -s claude-old 'claude --resume old'"
+
+
+def test_a_resume_line_without_tmux_or_on_windows_is_the_plain_one(rig, store, tmux_on_path, monkeypatch):
+    """No tmux on the PATH: `cd <dir> && claude --resume <id>`; on Windows PowerShell's line, tmux or not."""
+    adapter, run, _ = rig
+    start(store)
+    assert adapter.resume_line('claude:old', '/fixture', windows=True) == (
+        "cd -ErrorAction Stop '/fixture'; claude --resume old")
+    monkeypatch.setattr(system, 'which', lambda name, path, windows=False: None)
+    assert adapter.resume_line('claude:old', '/fixture', windows=False) == 'cd /fixture && claude --resume old'
+    assert adapter.where('claude:old')['command'] == as_typed('cd /fixture && claude --resume old')
+
+
+@no_tmux
+def test_the_notices_give_the_tmux_resume_line(rig, store, tmux_on_path):
+    """iam's notice and the start hook's suggestion offer the tmux line `sessions` gives."""
+    from conftest import send
+    from kaiusap.following import suggest
+    adapter, run, _ = rig
+    start(store)
+    bind(store, adapter)  # alpha, in a session that has since ended
+    start(store, sid='snd', pid=20)
+    bind(store, adapter, 'snd', 'beta', pid=20)
+    send(Core(store, Identity('claude', 'snd', 'claude:snd', '/fixture', 'root', pid=20, process_started_at=START), adapter),
+         to='alpha')
+    providers = Providers({'claude': adapter}, store)
+    line = "tmux -L default new-session -A -s alpha -c /fixture 'claude --resume old'"
+    assert adapter.where('claude:old')['command'] == line
+    told = suggest(store, providers, {'kind': 'startup', 'session_key': 'claude:new', 'tmux_session': 'alpha'}, {})
+    assert f'quit and resume it ({line});' in told
+    taken = Core(store, Identity('claude', 'new', 'claude:new', '/fixture', 'root', pid=30, process_started_at=START),
+                 providers).run('iam', {'handle': 'alpha'})
+    assert taken['notice'] == ("That session isn't running; its earlier messages stay with it. To carry on as that "
+                               f"assistant instead, resume it: {line}.")
 
 
 def test_a_resume_line_is_written_for_powershell_on_windows():
@@ -1180,8 +1476,8 @@ def test_sessions_gives_background_attach_command(rig, store, job):
     run.rows = [{'pid': 10, 'sessionId': 'old', 'kind': 'background', **({'id': job} if job else {})}]
     providers = Providers({'claude': adapter}, store)
     row = Core(store, Identity(), providers).run('sessions', {})['sessions'][0]
-    assert row['where'] == 'background'
-    assert row['command'] == ('claude attach job12345' if job else None)
+    assert row['where'] == 'background' and row['command'] is None  # the attach line is the surface's
+    assert [s['command'] for s in row['surfaces']] == ['claude attach job12345' if job else None]
 
 
 # ----- context use, from the transcript's end ----------------------------------------------------
@@ -2215,6 +2511,9 @@ def test_spawned_rows_are_the_subagents_with_their_own_facts(store, tmp_path):
         assert keys[keys.index(key) + 1:keys.index(key) + 5] == [row["session_key"] for row in rows]
         spawned = {row["session_key"]: row for row in result["sessions"] if row["spawned_by"]}
         assert spawned[f"{key}/done1"]["context"]["used"] == 100 and spawned[f"{key}/busy"]["can_send"] is False
+        # A spawned agent runs in its session's process: the top-level row lists the surfaces, its rows none.
+        assert all(row["surfaces"] is None and row["open_in_app"] is None for row in spawned.values())
+        assert [s["pid"] for s in next(r for r in result["sessions"] if r["session_key"] == key)["surfaces"]] == [fixture.PID]
         # Each row's liveness reuses what the call already read: one listing, one `ps` per process.
         assert sum(args[:1] == ["claude"] for args in calls) == 1
         assert sum(args[:1] == ["ps"] and args[-1] == str(fixture.PID) for args in calls) <= 1

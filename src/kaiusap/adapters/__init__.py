@@ -13,6 +13,8 @@ from ..errors import Error
 # tells the user rather than reading the store itself.
 UNIDENTIFIED_CLOSE = " Tell the user; don't read kaiusap's files unless they ask."
 SPAWNED_AGENT_TEXT = 'You are a spawned agent and may only look (whoami, who, inbox, read, help, pause). Report to the agent that started you, which sends.'
+# A session or thread id as Claude and Codex write it: a UUID in lowercase hex.
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
 @dataclass(frozen=True)

@@ -574,7 +574,7 @@ def test_a_process_whose_modules_cant_be_read(tmp_path, monkeypatch, refusal, pr
     monkeypatch.setattr(system._kernel32, "CreateToolhelp32Snapshot", snapshot)
     monkeypatch.setattr(system.ctypes, "get_last_error", lambda: codes[refusal])
     paths = {"inside": str(folder / "Scripts" / "kaiusap.exe"), "elsewhere": r"C:\Windows\System32\cmd.exe", None: None}
-    monkeypatch.setattr(system, "_program", lambda pid: paths[program])
+    monkeypatch.setattr(system, "program_path", lambda pid: paths[program])
     if named == "error":
         with pytest.raises(OSError):
             system.processes_using([folder])
@@ -599,7 +599,7 @@ def test_a_process_that_refuses_with_no_access_is_known_by_its_program(machine, 
         patch.setattr(system._kernel32, "CreateToolhelp32Snapshot", refused)
         patch.setattr(system.ctypes, "get_last_error", lambda: pending.pop() if pending else real_error())
         path = first / "Scripts" / "kaiusap.exe" if program == "inside" else Path(r"C:\Windows\System32\LsaIso.exe")
-        patch.setattr(system, "_program", lambda pid: str(path))
+        patch.setattr(system, "program_path", lambda pid: str(path))
         assert upgrade(machine, THIRD, "0.3.0") == 0
     if program == "inside":
         assert folders(removal(machine)["in_use"]) == [first.name] and files(first) == before
